@@ -5,10 +5,14 @@ import { ApiError } from "./errors";
 import { createHttpClient, type HttpClient, type Transport } from "./http";
 import {
   decodeBoards,
+  decodeConfiguration,
+  decodeItem,
   decodeItemPage,
   decodeSprints,
   decodeWorkspace,
+  decodeWorkspaces,
   type WireBoard,
+  type WireConfiguration,
   type WireItem,
   type WireItemPage,
   type WireSprint,
@@ -31,6 +35,7 @@ export const ITEM_PAGE_SIZE = 200;
  */
 export interface WorkspaceApiClient {
   readonly config: ApiConfig;
+  readonly workspaceKey: string;
   getWorkspace(signal?: AbortSignal): Promise<WireWorkspace>;
   listBoards(signal?: AbortSignal): Promise<WireBoard[]>;
   /** One page, newest first; `cursor` is the `next` of the page before. */
@@ -41,9 +46,36 @@ export interface WorkspaceApiClient {
   listSprints(signal?: AbortSignal): Promise<WireSprint[]>;
   /** The keys of the items in one sprint, following `next` until the last page. */
   listSprintItemKeys(sprintKey: string, signal?: AbortSignal): Promise<string[]>;
+  /** The effective configuration, which the item forms are drawn from (VEC-69, VEC-70). */
+  getConfiguration(signal?: AbortSignal): Promise<WireConfiguration>;
+  /** One item, with the version a write to it takes back. */
+  getItem(itemKey: string, signal?: AbortSignal): Promise<WireItem>;
+  /** VEC-16's writes: each answers the item as written, or throws an `ApiError` carrying the problem. */
+  createItem(body: ItemWrite & { column?: string; board?: string }): Promise<WireItem>;
+  editItem(itemKey: string, version: number, body: ItemWrite): Promise<WireItem>;
+  moveItem(itemKey: string, version: number, body: { column: string; fields?: Record<string, unknown> }): Promise<WireItem>;
 }
 
-export interface ClientOptions {
+/** A write's body: the title, and a JSON merge patch of the open fields. */
+export interface ItemWrite {
+  title?: string;
+  fields?: Record<string, unknown>;
+}
+
+/**
+ * The read above any one workspace — which workspaces the server holds — and a
+ * client for the one the user opens. The workspace is chosen at run time, so one
+ * bundle serves any deployment.
+ */
+export interface ApiClient {
+  readonly config: ApiConfig;
+  /** Every workspace on the server, in the server's order (newest first). */
+  listWorkspaces(signal?: AbortSignal): Promise<WireWorkspace[]>;
+  /** A client for one workspace, over the same transport. */
+  workspace(workspaceKey: string): WorkspaceApiClient;
+}
+
+export interface ApiClientOptions {
   config: ApiConfig;
   /** Injected by the suite; defaults to `fetch` through `createHttpClient`. */
   transport?: Transport;
@@ -53,17 +85,37 @@ export interface ClientOptions {
   pageSize?: number;
 }
 
-export function createWorkspaceApiClient(options: ClientOptions): WorkspaceApiClient {
-  const { config } = options;
-  const http =
+export interface ClientOptions extends ApiClientOptions {
+  workspaceKey: string;
+}
+
+function httpFor(options: ApiClientOptions): HttpClient {
+  return (
     options.http ??
     createHttpClient({
-      baseUrl: config.baseUrl,
-      timeoutMs: config.timeoutMs,
+      baseUrl: options.config.baseUrl,
+      timeoutMs: options.config.timeoutMs,
       transport: options.transport,
-    });
+    })
+  );
+}
 
-  const workspacePath = `/workspaces/${encodeURIComponent(config.workspaceKey)}`;
+export function createApiClient(options: ApiClientOptions): ApiClient {
+  const http = httpFor(options);
+  return {
+    config: options.config,
+    async listWorkspaces(signal) {
+      return decodeWorkspaces(await http.getJson("/workspaces", signal));
+    },
+    workspace: (workspaceKey) => createWorkspaceApiClient({ ...options, http, workspaceKey }),
+  };
+}
+
+export function createWorkspaceApiClient(options: ClientOptions): WorkspaceApiClient {
+  const { config, workspaceKey } = options;
+  const http = httpFor(options);
+
+  const workspacePath = `/workspaces/${encodeURIComponent(workspaceKey)}`;
   const pageSize = options.pageSize ?? ITEM_PAGE_SIZE;
 
   async function getItemPage(cursor: string | null, signal?: AbortSignal, sprintKey?: string) {
@@ -93,6 +145,7 @@ export function createWorkspaceApiClient(options: ClientOptions): WorkspaceApiCl
 
   return {
     config,
+    workspaceKey,
     async getWorkspace(signal) {
       return decodeWorkspace(await http.getJson(workspacePath, signal));
     },
@@ -107,15 +160,29 @@ export function createWorkspaceApiClient(options: ClientOptions): WorkspaceApiCl
     async listSprintItemKeys(sprintKey, signal) {
       return (await listAll(signal, sprintKey)).map((item) => item.key);
     },
+    async getConfiguration(signal) {
+      return decodeConfiguration(await http.getJson(`${workspacePath}/configuration`, signal));
+    },
+    async getItem(itemKey, signal) {
+      return decodeItem(await http.getJson(`${workspacePath}/items/${encodeURIComponent(itemKey)}`, signal));
+    },
+    async createItem(body) {
+      return decodeItem(await http.sendJson("POST", `${workspacePath}/items`, body));
+    },
+    async editItem(itemKey, version, body) {
+      return decodeItem(await http.sendJson("PATCH", `${workspacePath}/items/${encodeURIComponent(itemKey)}`, body, version));
+    },
+    async moveItem(itemKey, version, body) {
+      return decodeItem(
+        await http.sendJson("POST", `${workspacePath}/items/${encodeURIComponent(itemKey)}/move`, body, version),
+      );
+    },
   };
 }
 
 /** Builds a client from the build-time environment. Throws `ApiError("config")`. */
-export function createWorkspaceApiClientFromEnv(
-  env: ApiEnv,
-  transport?: Transport,
-): WorkspaceApiClient {
-  return createWorkspaceApiClient({ config: readApiConfig(env), transport });
+export function createApiClientFromEnv(env: ApiEnv, transport?: Transport): ApiClient {
+  return createApiClient({ config: readApiConfig(env), transport });
 }
 
 /**

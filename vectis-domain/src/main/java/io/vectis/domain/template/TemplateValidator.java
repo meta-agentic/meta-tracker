@@ -12,6 +12,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
+import java.util.function.Function;
+import java.util.stream.IntStream;
+import java.util.stream.Stream;
 
 /**
  * Validation of a merged, order-normalised configuration document. It checks meaning only; the
@@ -26,8 +29,10 @@ final class TemplateValidator {
     static final List<String> CATEGORIES = List.of("START_STATE", "IN_PROGRESS", "END_STATE");
     /** DISCONTINUED: work stopped without completion and with no viable path forward (a no go). */
     static final List<String> OUTCOMES = List.of("DELIVERED", "DISCONTINUED");
-    static final List<String> FIELD_TYPES = List.of("number", "text", "date");
+    static final List<String> FIELD_TYPES = FieldValues.TYPES;
     static final List<String> SCALES = List.of("fibonacci", "linear");
+    /** Members of {@code fields} that Vectis itself gives every item: no template may declare them. */
+    static final List<String> RESERVED_FIELDS = List.of("type", "parentId");
     /** How work is paced: sprints (Scrum), continuous flow (Kanban), or phases separated by gates (stage-gate). */
     static final List<String> CADENCES = List.of("sprint", "flow", "phase");
 
@@ -40,9 +45,10 @@ final class TemplateValidator {
             "document", List.of("template", "version", "name", "description", "extends", "locks",
                     "states", "stateOrder", "itemTypes", "fields", "settings", "cadence", "deliveryGates"),
             "states", List.of("name", "description", "category", "outcome", "onBoard", "after", "before",
-                    "wipLimit", "enterFrom", "gate"),
-            "itemTypes", List.of("name", "description", "parents"),
-            "fields", List.of("name", "description", "type", "scale"),
+                    "wipLimit", "enterFrom", "gate", "requires"),
+            "itemTypes", List.of("name", "description", "parents", "icon", "fields", "required"),
+            "fields", List.of("name", "description", "type", "scale", "options", "default"),
+            "option", List.of("key", "name", "icon"),
             "settings", List.of("defaultItemType", "gatedDelivery"),
             "cadence", List.of("mode", "sprintDays"),
             "gate", List.of("approvals"));
@@ -50,6 +56,7 @@ final class TemplateValidator {
     static void validate(Map<String, Object> doc, List<Violation> v) {
         members("", doc, "document", v);
         Map<String, Object> states = obj(doc.get("states"));
+        Map<String, Object> fields = obj(doc.get("fields"));
         boolean start = false;
         boolean delivered = false;
         for (Map.Entry<String, Object> e : states.entrySet()) {
@@ -92,6 +99,7 @@ final class TemplateValidator {
             if (st.containsKey("gate")) {
                 gate(p + ".gate", st, v);
             }
+            fieldKeys(p + ".requires", st.get("requires"), fields.keySet()).forEach(v::add);
         }
         if (!start || !delivered) {
             v.add(Violation.of("states", "needs at least one START_STATE state and one END_STATE state with outcome DELIVERED"));
@@ -108,17 +116,23 @@ final class TemplateValidator {
             members("itemTypes." + k + ".", obj(x), "itemTypes", v);
         });
         itemTypeHierarchy(types, v);
-        obj(doc.get("fields")).forEach((k, x) -> {
+        fields.forEach((k, x) -> {
             Map<String, Object> f = obj(x);
-            requireName("fields." + k, f, v);
-            members("fields." + k + ".", f, "fields", v);
+            String p = "fields." + k;
+            requireName(p, f, v);
+            members(p + ".", f, "fields", v);
+            if (RESERVED_FIELDS.contains(k)) {
+                v.add(Violation.of(p, "'" + k + "' is a member Vectis keeps on every item; declare the field under another key"));
+            }
             if (!in(FIELD_TYPES, f.get("type"))) {
-                v.add(Violation.of("fields." + k + ".type", "must be one of " + FIELD_TYPES));
+                v.add(Violation.of(p + ".type", "must be one of " + FIELD_TYPES));
             }
             if (f.containsKey("scale") && !("number".equals(f.get("type")) && in(SCALES, f.get("scale")))) {
-                v.add(Violation.of("fields." + k + ".scale", "must be one of " + SCALES + " on a number field"));
+                v.add(Violation.of(p + ".scale", "must be one of " + SCALES + " on a number field"));
             }
+            Stream.concat(options(p + ".options", f), defaultValue(p + ".default", f)).forEach(v::add);
         });
+        types.forEach((k, x) -> typeForm("itemTypes." + k, obj(x), fields.keySet()).forEach(v::add));
         Object def = obj(doc.get("settings")).get("defaultItemType");
         if (!(def instanceof String d && types.containsKey(d))) {
             v.add(Violation.of("settings.defaultItemType", "references unknown item type " + compact(def)));
@@ -129,13 +143,107 @@ final class TemplateValidator {
         gatedDelivery(doc, v);
     }
 
+    /*
+     * The form vocabulary (ADR-VEC-03, amendment 1). Each rule answers its violations as a stream,
+     * in the order a reader meets the members; validate() adds them where the element is checked.
+     */
+
+    /** An item type's form members: its icon, its field list, and its required fields, each one it has. */
+    private static Stream<Violation> typeForm(String path, Map<String, Object> type, Set<String> declared) {
+        Collection<String> own = type.get("fields") == null ? declared : strings(type.get("fields"));
+        return Stream.of(
+                icon(path + ".icon", type),
+                fieldKeys(path + ".fields", type.get("fields"), declared),
+                fieldKeys(path + ".required", type.get("required"), declared),
+                strings(type.get("required")).stream()
+                        .filter(r -> declared.contains(r) && !own.contains(r))
+                        .map(r -> Violation.of(path + ".required", "'" + r + "' is not one of this type's fields")))
+                .flatMap(Function.identity());
+    }
+
+    /**
+     * A list of declared field keys ({@code itemTypes.<t>.fields}, {@code itemTypes.<t>.required},
+     * {@code states.<s>.requires}): an array of keys, each a field the document declares, none twice.
+     * Absent is allowed.
+     */
+    private static Stream<Violation> fieldKeys(String path, Object list, Set<String> declared) {
+        if (list == null) {
+            return Stream.empty();
+        }
+        if (!isKeyList(list)) {
+            return Stream.of(Violation.of(path, "must be an array of field keys"));
+        }
+        List<String> keys = strings(list);
+        return IntStream.range(0, keys.size()).boxed().flatMap(i -> {
+            String k = keys.get(i);
+            if (!declared.contains(k)) {
+                return Stream.of(Violation.of(path, "references unknown field '" + k + "'"));
+            }
+            return keys.indexOf(k) < i ? Stream.of(Violation.of(path, "lists '" + k + "' twice")) : Stream.empty();
+        });
+    }
+
+    /** A choice field has at least one option, each {@code {key, name, icon?}}; no other field has options. */
+    private static Stream<Violation> options(String path, Map<String, Object> field) {
+        if (!"choice".equals(field.get("type"))) {
+            return field.containsKey("options")
+                    ? Stream.of(Violation.of(path, "only a choice field has options"))
+                    : Stream.empty();
+        }
+        if (!(field.get("options") instanceof List<?> list) || list.isEmpty()) {
+            return Stream.of(Violation.of(path, "a choice field has an array of at least one option"));
+        }
+        return IntStream.range(0, list.size()).boxed()
+                .flatMap(i -> option(path + "[" + i + "]", list.get(i), list.subList(0, i)));
+    }
+
+    /** One option: an object, its key in the key format and no {@code earlier} option's, named, its icon known. */
+    private static Stream<Violation> option(String path, Object option, List<?> earlier) {
+        if (!(option instanceof Map<?, ?>)) {
+            return Stream.of(Violation.of(path, "must be an object {key, name}"));
+        }
+        Map<String, Object> o = obj(option);
+        return Stream.of(
+                unknownMembers(path + ".", o, "option"),
+                optionKey(path + ".key", o.get("key"), earlier),
+                missingName(path, o),
+                icon(path + ".icon", o))
+                .flatMap(Function.identity());
+    }
+
+    private static Stream<Violation> optionKey(String path, Object key, List<?> earlier) {
+        if (!(key instanceof String k && LevelResolver.KEY.matcher(k).matches())) {
+            return Stream.of(Violation.of(path, "must match " + LevelResolver.KEY.pattern()));
+        }
+        return earlier.stream().anyMatch(e -> e instanceof Map<?, ?> m && k.equals(m.get("key")))
+                ? Stream.of(Violation.of(path, "'" + k + "' is already an option"))
+                : Stream.empty();
+    }
+
+    /** A default, where one is given on a field of a known kind, is a value of the field. */
+    private static Stream<Violation> defaultValue(String path, Map<String, Object> field) {
+        Object d = field.get("default");
+        return d != null && in(FIELD_TYPES, field.get("type")) && FieldValues.problem(field, d) != null
+                ? Stream.of(Violation.of(path, "is not a value of this field: " + compact(d)))
+                : Stream.empty();
+    }
+
+    /** An icon, where one is given, names one of the icons every client draws. */
+    private static Stream<Violation> icon(String path, Map<String, Object> el) {
+        return el.containsKey("icon") && !in(FieldValues.ICONS, el.get("icon"))
+                ? Stream.of(Violation.of(path, "must be one of " + FieldValues.ICONS + ", was " + compact(el.get("icon"))))
+                : Stream.empty();
+    }
+
     /** Members outside the closed set are rejected, one violation per unknown member. */
     private static void members(String path, Map<String, Object> el, String kind, List<Violation> v) {
-        for (String m : el.keySet()) {
-            if (!MEMBERS.get(kind).contains(m)) {
-                v.add(Violation.of(path + m, "unknown member; allowed: " + MEMBERS.get(kind)));
-            }
-        }
+        unknownMembers(path, el, kind).forEach(v::add);
+    }
+
+    private static Stream<Violation> unknownMembers(String path, Map<String, Object> el, String kind) {
+        return el.keySet().stream()
+                .filter(m -> !MEMBERS.get(kind).contains(m))
+                .map(m -> Violation.of(path + m, "unknown member; allowed: " + MEMBERS.get(kind)));
     }
 
     /**
@@ -289,8 +397,12 @@ final class TemplateValidator {
     }
 
     private static void requireName(String path, Map<String, Object> el, List<Violation> v) {
-        if (!(el.get("name") instanceof String n) || n.isBlank()) {
-            v.add(Violation.of(path + ".name", "required"));
-        }
+        missingName(path, el).forEach(v::add);
+    }
+
+    private static Stream<Violation> missingName(String path, Map<String, Object> el) {
+        return el.get("name") instanceof String n && !n.isBlank()
+                ? Stream.empty()
+                : Stream.of(Violation.of(path + ".name", "required"));
     }
 }

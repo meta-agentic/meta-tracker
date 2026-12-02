@@ -37,7 +37,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 /**
- * VEC-69 against PostgreSQL 16: the configuration read API, the template reads and the one
+ * VEC-69 against PostgreSQL 18: the configuration read API, the template reads and the one
  * problem shape of the {@code /api/v1} conventions.
  */
 @QuarkusTest
@@ -53,7 +53,7 @@ class ConfigurationApiTest {
             {"states": {"refined": {"name": "Refined", "category": "START_STATE", "after": "backlog"}}}""";
 
     private final List<LogRecord> warnings = new CopyOnWriteArrayList<>();
-    private final Logger chainLog = Logger.getLogger("io.vectis.server.api.TemplateChains");
+    private final Logger chainLog = Logger.getLogger("io.vectis.persistence.TemplateChains");
     private final Handler capture = new Handler() {
         @Override
         public void publish(LogRecord r) {
@@ -195,7 +195,7 @@ class ConfigurationApiTest {
         tenantTemplate("acme" + SEQ.incrementAndGet(), 1, 1, "{}");
         given().when().get("/api/v1/templates")
                 .then().statusCode(200)
-                .body("key", contains("base", "hybrid", "kanban", "scrum"))
+                .body("key", contains("base", "hybrid", "kanban", "scrum", "stage-gate"))
                 .body("find { it.key == 'base' }.owner", equalTo("system"))
                 .body("find { it.key == 'base' }.latest", equalTo(1))
                 .body("find { it.key == 'base' }.parent", nullValue())
