@@ -165,6 +165,90 @@
   transform: translateY(1px);
 }
 
+/* ---------- Card on a board a client may write to ---------- */
+
+/* The card, and over its top-right corner its handle, Rename and Delete. They
+   show on hover and while focus is inside, and always where nothing hovers. */
+.vec-card-shell {
+  position: relative;
+  touch-action: manipulation;
+}
+
+.vec-card-shell[data-dragging] {
+  opacity: 0.4;
+}
+
+.vec-card__actions {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  display: flex;
+  gap: 2px;
+  border-radius: 8px;
+  background: var(--vec-surface);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.vec-card-shell:hover .vec-card__actions,
+.vec-card-shell:focus-within .vec-card__actions {
+  opacity: 1;
+}
+
+@media (hover: none) {
+  .vec-card__actions {
+    opacity: 1;
+  }
+}
+
+.vec-card__action {
+  position: relative;
+  display: inline-flex;
+}
+
+.vec-card__actions .vec-icon-button {
+  width: 26px;
+  height: 26px;
+}
+
+.vec-card__handle {
+  cursor: grab;
+}
+
+.vec-card--editing {
+  cursor: default;
+}
+
+.vec-card__rename {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.vec-card__rename-actions {
+  display: flex;
+  gap: 6px;
+}
+
+/* What follows the pointer while a card is dragged: the card, lifted. */
+.vec-card-overlay {
+  cursor: grabbing;
+}
+
+.vec-card-overlay .vec-card {
+  box-shadow: var(--vec-shadow-lg);
+  transform: rotate(1deg);
+}
+
+.vec-column[data-dropping] {
+  outline: 2px dashed var(--vec-focus-ring);
+  outline-offset: -2px;
+}
+
+.vec-board__error {
+  margin: 0 20px;
+}
+
 /* Glyph and key on the left, points on the right. */
 .vec-card__top {
   display: flex;

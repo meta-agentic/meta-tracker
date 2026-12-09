@@ -4,15 +4,14 @@ import { useWorkspaceStore } from "../store/workspaceStore";
 import { boardColumns, selectActiveBoard } from "../store/selectors";
 import { dict } from "../store/dict";
 import { rememberBoardColumnCount } from "../store/boardShape";
-import { useNumberFormat } from "../i18n/format";
 import { filterIssues, isFilterActive, useBoardFilter } from "../store/boardFilter";
 import type { ID, Issue } from "../store/types";
+import { useItemWrites } from "../forms/itemWritesContext";
+import { BoardColumn } from "./BoardColumn";
+import { EditableBoard } from "./EditableBoard";
 import { IssueCard } from "./IssueCard";
 import { BoardIcon, SearchIcon } from "./icons";
 import { EmptyState } from "./states";
-
-/** Cards rendered per column before the rest collapse into a "+N more" line. */
-const COLUMN_CARD_LIMIT = 50;
 
 export interface BoardViewProps {
   onOpenIssue: (issueId: ID) => void;
@@ -32,7 +31,7 @@ export interface BoardViewProps {
  */
 export function BoardView({ onOpenIssue, only }: BoardViewProps) {
   const { t } = useTranslation();
-  const number = useNumberFormat();
+  const writes = useItemWrites();
   const board = useWorkspaceStore(selectActiveBoard);
   const issuesById = useWorkspaceStore((s) => s.issuesById);
   const epicsById = useWorkspaceStore((s) => s.epicsById);
@@ -90,45 +89,38 @@ export function BoardView({ onOpenIssue, only }: BoardViewProps) {
     );
   }
 
+  // A workspace a client may write to takes drags, renames and deletes; one
+  // bound to its source, or whose writability is not known yet, shows the cards
+  // alone. So does the Sprint tab (`only`), which shows a sprint read-only.
+  if (only === undefined && writes !== null && writes.readOnly === false && writes.configuration !== null) {
+    return (
+      <EditableBoard
+        board={board}
+        columns={columns}
+        epicsById={epicsById}
+        writes={writes}
+        cfg={writes.configuration}
+        onOpenIssue={onOpenIssue}
+      />
+    );
+  }
+
   return (
     <div className="vec-board">
-      {board.columns.map((column) => {
-        const issues = columns[column.id] ?? [];
-        const headingId = `vec-column-${column.id}`;
-        return (
-          <section key={column.id} className="vec-column" aria-labelledby={headingId}>
-            <div className="vec-column__header">
-              <h2 id={headingId} className="vec-column__name">
-                {/* Column names are user data, not chrome — deliberately not localized. */}
-                {column.name}
-              </h2>
-              <span className="vec-count">
-                {t("board.columnCount", { count: number(issues.length) })}
-              </span>
-            </div>
-            <div className="vec-column__body">
-              {issues.length === 0 && (
-                <p className="vec-column__empty">{t("board.columnEmpty")}</p>
-              )}
-              {issues.slice(0, COLUMN_CARD_LIMIT).map((issue) => (
-                <IssueCard
-                  key={issue.id}
-                  issue={issue}
-                  epic={issue.epicId ? (epicsById[issue.epicId] ?? null) : null}
-                  onOpen={onOpenIssue}
-                />
-              ))}
-              {issues.length > COLUMN_CARD_LIMIT && (
-                <p className="vec-column__more">
-                  {t("board.moreIssues", {
-                    count: number(issues.length - COLUMN_CARD_LIMIT),
-                  })}
-                </p>
-              )}
-            </div>
-          </section>
-        );
-      })}
+      {board.columns.map((column) => (
+        <BoardColumn key={column.id} column={column} issues={columns[column.id] ?? []}>
+          {(shown) =>
+            shown.map((issue) => (
+              <IssueCard
+                key={issue.id}
+                issue={issue}
+                epic={issue.epicId ? (epicsById[issue.epicId] ?? null) : null}
+                onOpen={onOpenIssue}
+              />
+            ))
+          }
+        </BoardColumn>
+      ))}
     </div>
   );
 }

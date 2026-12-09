@@ -70,6 +70,10 @@ export interface Issue {
   sprint?: string | null;
   extension?: number | null;
   intension?: number | null;
+  /** The server's ordering key within the column, which a drag computes a new one from. */
+  rank?: string;
+  /** The version the client last read, which a write to the item is made against. */
+  version?: number;
 }
 
 /** The workspace the snapshot belongs to — what the app shell names. */

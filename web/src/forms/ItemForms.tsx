@@ -8,17 +8,8 @@ import { useWorkspaceStore } from "../store/workspaceStore";
 import { ConfiguredForm } from "./ConfiguredForm";
 import { enterForm, itemForm, promptFor, toBody, valuesOf, type Choice, type FormDefinition } from "./definition";
 import { useItemWrites, type ItemWrites } from "./itemWritesContext";
+import { promptWrite, refusal } from "./writes";
 import { check, created, defaultType, type Effective, type FieldViolation, type Fields } from "./rules";
-
-/** The violations a refused write carries, and a sentence for a refusal that names no field. */
-function refusal(error: unknown, t: (key: string) => string): { violations: FieldViolation[]; message: string | null } {
-  if (error instanceof ApiError && error.problem) {
-    if (error.status === 412) return { violations: [], message: t("form.stale") };
-    if (error.problem.violations.length > 0) return { violations: error.problem.violations, message: null };
-    return { violations: [], message: error.problem.detail ?? error.message };
-  }
-  return { violations: [], message: error instanceof Error ? error.message : String(error) };
-}
 
 /**
  * Items of the open workspace that an item of `type` may sit under, from what
@@ -321,16 +312,9 @@ export function MoveItemControl({ itemKey, columns, current }: { itemKey: string
 
   function submitPrompt() {
     if (!prompt || !cfg) return;
-    const body = toBody(prompt.definition, values, "create");
-    const type = typeof prompt.item.fields.type === "string" ? prompt.item.fields.type : "";
-    const local = check(cfg, {
-      op: "move",
-      item: { state: prompt.item.column, fields: { ...(prompt.item.fields as Fields), type } },
-      to,
-      fields: body.fields,
-    });
-    if (local.length > 0) return setViolations(local);
-    void send(prompt.item, body.fields);
+    const write = promptWrite(cfg, prompt.item, to, prompt.definition, values);
+    if (write.violations.length > 0) return setViolations(write.violations);
+    void send(prompt.item, write.fields);
   }
 
   const toName = columns.find((c) => c.key === to)?.name ?? to;
@@ -366,26 +350,59 @@ export function MoveItemControl({ itemKey, columns, current }: { itemKey: string
         </p>
       )}
       {prompt && (
-        <section className="vec-form__prompt" aria-label={t("form.promptTitle", { state: toName })}>
-          <p className="vec-form__prompt-lead">{t("form.promptTitle", { state: toName })}</p>
-          <ConfiguredForm
-            definition={prompt.definition}
-            values={values}
-            violations={violations}
-            formError={formError}
-            busy={busy}
-            stateName={toName}
-            submitLabel={t("form.moveToState", { state: toName })}
-            onChange={(path, value) => setValues({ ...values, [path]: value })}
-            onSubmit={submitPrompt}
-            onCancel={() => {
-              setPrompt(null);
-              setViolations([]);
-              setFormError(null);
-            }}
-          />
-        </section>
+        <MovePrompt
+          definition={prompt.definition}
+          values={values}
+          violations={violations}
+          formError={formError}
+          busy={busy}
+          stateName={toName}
+          onChange={(path, value) => setValues({ ...values, [path]: value })}
+          onSubmit={submitPrompt}
+          onCancel={() => {
+            setPrompt(null);
+            setViolations([]);
+            setFormError(null);
+          }}
+        />
       )}
     </div>
+  );
+}
+
+/**
+ * The prompt for what a state needs before an item may enter it: in "Move
+ * to…" and after a drop on the board. Exactly the missing fields, and Cancel
+ * leaves the item where it was.
+ */
+export function MovePrompt(props: {
+  definition: FormDefinition;
+  values: Record<string, string>;
+  violations: FieldViolation[];
+  formError: string | null;
+  busy: boolean;
+  stateName: string;
+  onChange: (path: string, value: string) => void;
+  onSubmit: () => void;
+  onCancel: () => void;
+}) {
+  const { t } = useTranslation();
+  const { stateName } = props;
+  return (
+    <section className="vec-form__prompt" aria-label={t("form.promptTitle", { state: stateName })}>
+      <p className="vec-form__prompt-lead">{t("form.promptTitle", { state: stateName })}</p>
+      <ConfiguredForm
+        definition={props.definition}
+        values={props.values}
+        violations={props.violations}
+        formError={props.formError}
+        busy={props.busy}
+        stateName={stateName}
+        submitLabel={t("form.moveToState", { state: stateName })}
+        onChange={props.onChange}
+        onSubmit={props.onSubmit}
+        onCancel={props.onCancel}
+      />
+    </section>
   );
 }
