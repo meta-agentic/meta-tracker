@@ -10,7 +10,11 @@ public final class CommandRejectedException extends CommandException {
     private final List<Violation> violations;
 
     CommandRejectedException(List<Violation> violations) {
-        super("the item breaks the workspace's rules");
+        this("the item breaks the workspace's rules", violations);
+    }
+
+    CommandRejectedException(String message, List<Violation> violations) {
+        super(message);
         this.violations = List.copyOf(violations);
     }
 

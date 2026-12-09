@@ -15,6 +15,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -461,6 +462,46 @@ public class ItemRepository {
                 .map(rows -> {
                     Item moved = single(rows, item);
                     return Change.of(moved, ItemEvents.sprintAssigned(moved, scope.at()));
+                }));
+    }
+
+    /**
+     * Puts the item in the sprint {@code sprintId}, or back in the backlog if it is null, if the
+     * stored item is still at {@code expectedVersion}, and appends {@code item.updated}. A sprint
+     * scopes the items of its own board and closes when it completes, so the sprint must be one of
+     * the item's board that is not completed, and the item must not be in a completed sprint. Fails
+     * with {@link ItemVersionConflictException} if the item is at another version and with
+     * {@link PlacementException} if either sprint refuses it; writes nothing then. Putting an item
+     * where it already is writes nothing either and returns the stored item.
+     */
+    public Uni<Item> moveToSprint(Item item, UUID sprintId, long expectedVersion, String origin) {
+        return log.writeToItem(item.id(), origin, scope -> requiringOwned(scope).connection()
+                .preparedQuery("""
+                        update item i set sprint_id = $1, version = i.version + 1, updated_at = now()
+                         where i.id = $2 and i.workspace_id = $3 and i.version = $4
+                           and i.sprint_id is distinct from $1
+                           and ($1::uuid is null or exists (select 1 from sprint s
+                                                              where s.id = $1 and s.board_id = i.board_id
+                                                                and s.status <> 'COMPLETED'))
+                           and (i.sprint_id is null or exists (select 1 from sprint s
+                                                                 where s.id = i.sprint_id and s.status <> 'COMPLETED'))
+                        returning\s""" + qualified("i"))
+                .execute(Tuple.of(sprintId, item.id(), item.workspaceId(), expectedVersion))
+                .chain(rows -> {
+                    if (rows.rowCount() == 1) {
+                        Item moved = map(rows.iterator().next());
+                        return Uni.createFrom().item(Change.of(moved, ItemEvents.sprintAssigned(moved, scope.at())));
+                    }
+                    return stored(scope, item).map(found -> {
+                        if (found.version() != expectedVersion) {
+                            throw new ItemVersionConflictException(item.id(), expectedVersion, found.version());
+                        }
+                        if (Objects.equals(found.sprintId(), sprintId)) {
+                            return Change.of(found); // already there: nothing written, no event
+                        }
+                        throw new PlacementException("item " + item.id() + " cannot move from sprint "
+                                + found.sprintId() + " to sprint " + sprintId);
+                    });
                 }));
     }
 

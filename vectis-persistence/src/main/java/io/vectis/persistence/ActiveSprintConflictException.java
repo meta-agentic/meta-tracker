@@ -13,4 +13,9 @@ public class ActiveSprintConflictException extends RuntimeException {
     public ActiveSprintConflictException(UUID boardId, Throwable cause) {
         super("board " + boardId + " already has an active sprint", cause);
     }
+
+    /** The same refusal, named in the words a client knows: the board's key and the active sprint's. */
+    public ActiveSprintConflictException(String message) {
+        super(message);
+    }
 }

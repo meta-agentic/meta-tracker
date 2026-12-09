@@ -20,6 +20,19 @@ class SprintTest {
     }
 
     @Test
+    void aSprintNotStoredYetHasNoKey() {
+        assertNull(Sprint.create(UUID.randomUUID(), "Sprint 1").key());
+    }
+
+    @Test
+    void startAndCompleteKeepTheKey() {
+        Sprint stored = new Sprint(UUID.randomUUID(), UUID.randomUUID(), "W-S1", "Sprint 1", SprintStatus.FUTURE,
+                null, null);
+
+        assertEquals("W-S1", stored.start().complete().key());
+    }
+
+    @Test
     void startMovesFutureToActiveAndStampsStartedAt() {
         Sprint started = Sprint.create(UUID.randomUUID(), "Sprint 1").start();
 
@@ -64,7 +77,7 @@ class SprintTest {
         UUID boardId = UUID.randomUUID();
 
         assertThrows(IllegalArgumentException.class,
-                () -> new Sprint(id, boardId, "Sprint 1", SprintStatus.ACTIVE, null, null));
+                () -> new Sprint(id, boardId, "W-S1", "Sprint 1", SprintStatus.ACTIVE, null, null));
     }
 
     @Test
@@ -74,6 +87,6 @@ class SprintTest {
         var startedAt = java.time.Instant.now();
 
         assertThrows(IllegalArgumentException.class,
-                () -> new Sprint(id, boardId, "Sprint 1", SprintStatus.COMPLETED, startedAt, null));
+                () -> new Sprint(id, boardId, "W-S1", "Sprint 1", SprintStatus.COMPLETED, startedAt, null));
     }
 }

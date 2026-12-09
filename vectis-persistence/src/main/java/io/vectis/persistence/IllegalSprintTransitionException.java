@@ -1,7 +1,6 @@
 package io.vectis.persistence;
 
 import io.vectis.domain.SprintStatus;
-import java.util.UUID;
 
 /**
  * Thrown when {@link SprintRepository#start} or {@link SprintRepository#complete} targets
@@ -13,8 +12,18 @@ import java.util.UUID;
  */
 public class IllegalSprintTransitionException extends RuntimeException {
 
-    public IllegalSprintTransitionException(UUID sprintId, SprintStatus expected, SprintStatus attempted) {
-        super("sprint " + sprintId + " is not " + expected
+    /**
+     * @param sprint    the sprint's key, or its id while it has none
+     * @param expected  the state the transition leaves from
+     * @param attempted the state it was to reach
+     */
+    public IllegalSprintTransitionException(String sprint, SprintStatus expected, SprintStatus attempted) {
+        super("sprint " + sprint + " is not " + expected
                 + " (concurrently modified, or already " + attempted + "?) — refusing transition to " + attempted);
+    }
+
+    /** The same refusal, named in the words a client knows. */
+    public IllegalSprintTransitionException(String message) {
+        super(message);
     }
 }

@@ -42,6 +42,16 @@ The item forms (VEC-70, `src/forms/`) add the configuration read and VEC-16's wr
 - `GET /workspaces/{key}/items/{item}`: one item with the `version` a write takes back.
 - `POST /workspaces/{key}/items` `{title, board?, column?, fields?}`, `PATCH .../items/{item}` `{title?, fields?}` and `POST .../items/{item}/move` `{column, fields?}`. Each write to an existing item sends `If-Match: "<version>"`, and `fields` is a JSON merge patch. A refusal's problem carries `violations` of `{field, message, code?}` (ADR-VEC-05 amendment 1), which `ApiError.problem.violations` holds and the form shows on the input whose path is `field`.
 
+The sprint writes are on the server and not called by the client yet; an agent or a script drives them over HTTP (`scripts/sprint-api-demo.sh` walks through them):
+
+- `GET /workspaces/{key}/sprints/{sprint}`: one sprint, `{key, name, state, start, end, closed, goal, committedPoints, donePoints}`, as the list of the workspace's sprints shows it.
+- `POST /workspaces/{key}/sprints` `{name?, board?, goal?, start?, end?}`: 201 with the sprint and its `Location`. Its key is minted as `<workspace key>-S<n>`; a sprint created without a name is named by its key; `start` and `end` are `YYYY-MM-DD`.
+- `POST .../sprints/{sprint}/start`: 200 with the sprint, now `ACTIVE`. A sprint that is not planned, or a board that already has an active sprint, is a 409.
+- `POST .../sprints/{sprint}/complete` `{moveTo?}`: 200 with the sprint, now `COMPLETED`. Its unfinished items, those not in an end state of the workflow (an item ended without being delivered is finished), go to the open sprint `moveTo` names, or to the backlog without it. A sprint that is not active is a 409; a `moveTo` that names no open sprint of the same board is a 422 on `moveTo`.
+- `PUT .../sprints/{sprint}/items/{item}` and `DELETE .../sprints/{sprint}/items/{item}`: put the item in the sprint, or take it out to the backlog. A scope change is a change to the item, so it sends `If-Match: "<version>"` and answers the item with its new ETag. A completed sprint, an item in another sprint that is completed, an item of another board, or removing an item the sprint does not hold, is a 409.
+
+Every sprint write on a workspace with `readOnly: true` is a 409. Each write appends to the workspace's event stream: `sprint.created`, `sprint.started`, `sprint.completed` (then one `item.updated` per item the completion moves), each carrying the sprint as stored, and `item.updated` for a scope change.
+
 No body carries an id (ADR-VEC-05 §3), so the store's ids are keys: a board's id is its key, an item's id is its key, and a column's id is its key, which is unique within its board, the only scope the store looks a column up in. A column with `onBoard: false` is left off the board; its items stay issues and show in the backlog.
 
 Every error is `application/problem+json` (RFC 9457). `http.ts` reads it into `ApiError.problem` (`type`, `title`, `status`, `detail`) and makes the problem's own sentence the error message, which is what the error state shows. A body that is not a problem leaves the plain status error standing. A 404, such as an unknown workspace, is not retryable, so the error state offers no dead retry.

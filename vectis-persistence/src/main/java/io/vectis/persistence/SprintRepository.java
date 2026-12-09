@@ -7,6 +7,7 @@ import io.vectis.domain.TimeOrderedId;
 import io.vectis.persistence.WorkspaceEventLog.Change;
 import io.vertx.mutiny.sqlclient.Pool;
 import io.vertx.mutiny.sqlclient.Row;
+import io.vertx.mutiny.sqlclient.RowSet;
 import io.vertx.mutiny.sqlclient.SqlConnection;
 import io.vertx.mutiny.sqlclient.Tuple;
 import io.vertx.pgclient.PgException;
@@ -17,14 +18,45 @@ import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.Optional;
 import java.util.UUID;
+import java.util.function.Function;
+import java.util.stream.Stream;
 
 /** Non-blocking reads and writes for {@link Sprint}. */
 @ApplicationScoped
 public class SprintRepository {
 
     private static final String SINGLE_ACTIVE_CONSTRAINT = "sprint_board_single_active_idx";
+
+    /**
+     * The columns a {@link Sprint} is read from. A row that left FUTURE without the instant it was
+     * started or completed at (one a seed or a hand-written insert left) reads as started or
+     * completed when it was created, which keeps it a valid {@link Sprint}.
+     */
+    private static final String SPRINT_COLUMNS = "id, board_id, key, name, status,"
+            + " coalesce(started_at, case when status <> 'FUTURE' then created_at end) as started_at,"
+            + " coalesce(completed_at, case when status = 'COMPLETED' then created_at end) as completed_at";
+
+    /**
+     * Draws the workspace's next sprint number under the workspace lock, stepping past the highest
+     * number a sprint of its boards holds, as an item's draw does.
+     */
+    private static final String DRAW_KEY = """
+            update workspace w
+               set sprint_seq = greatest(w.sprint_seq, coalesce((select max(sprint_key_number(s.key, w.key))
+                                                                   from sprint s
+                                                                   join board b on b.id = s.board_id
+                                                                  where b.workspace_id = w.id), 0)) + 1
+             where w.id = $1
+            returning w.key, w.sprint_seq
+            """;
+
+    private static final String INSERT = """
+            insert into sprint (id, board_id, key, name, status, started_at, completed_at, goal, start_date, end_date)
+            values ($1, $2, $3, coalesce($4, $3), $5, $6, $7, $8, $9, $10)
+            returning\s""" + SPRINT_COLUMNS;
 
     /** Moves a completed sprint's items, returning them in PostgreSQL's uuid order, which is the event order. */
     private static final String MOVE_ITEMS = "with moved as ("
@@ -65,18 +97,54 @@ public class SprintRepository {
     }
 
     public Uni<Sprint> insert(Sprint sprint) {
-        return pool.preparedQuery("""
-                        insert into sprint (id, board_id, name, status, started_at, completed_at)
-                        values ($1, $2, $3, $4, $5, $6)
-                        """)
-                .execute(Tuple.of(
-                        sprint.id(),
-                        sprint.boardId(),
-                        sprint.name(),
-                        sprint.status().name(),
-                        toOffset(sprint.startedAt()),
-                        toOffset(sprint.completedAt())))
-                .replaceWith(sprint);
+        return insert(sprint, null);
+    }
+
+    /**
+     * Stores {@code sprint}, which has no key yet, with the next key of its board's workspace,
+     * {@code <workspace key>-S<n>}, and appends {@code sprint.created}; answers it as stored, with
+     * its key. Fails with {@link SourceBoundWorkspaceException} if the workspace is bound to a
+     * backlog source, and draws no number then.
+     */
+    public Uni<Sprint> insert(Sprint sprint, String origin) {
+        if (sprint.key() != null) {
+            return Uni.createFrom().failure(new IllegalArgumentException(
+                    "a sprint's key is minted when it is stored; got " + sprint.key()));
+        }
+        return log.writeToBoard(sprint.boardId(), origin, scope -> mint(scope.owned(), sprint.id(), sprint.boardId(),
+                sprint.name(), sprint.status(), sprint.startedAt(), sprint.completedAt(), null, null, null));
+    }
+
+    /**
+     * Creates a FUTURE sprint from {@code draft} with the next key of its workspace, as
+     * {@link #insert(Sprint, String)} does; a draft without a name is named by its key. Fails with
+     * {@link PlacementException} if the board is not in the draft's workspace, and with
+     * {@link SourceBoundWorkspaceException} if the workspace is bound to a backlog source; neither
+     * draws a number.
+     */
+    public Uni<Sprint> create(NewSprint draft, String origin) {
+        return log.writeToBoard(draft.boardId(), origin, scope -> {
+            if (!scope.owned().workspaceId().equals(draft.workspaceId())) {
+                throw new PlacementException("board " + draft.boardId() + " is in workspace " + scope.workspaceId()
+                        + ", not " + draft.workspaceId());
+            }
+            return mint(scope, TimeOrderedId.next(), draft.boardId(), draft.name(), SprintStatus.FUTURE, null, null,
+                    draft.goal(), draft.start(), draft.end());
+        });
+    }
+
+    private static Uni<Change<Sprint>> mint(WorkspaceEventLog.Scope scope, UUID id, UUID boardId, String name,
+            SprintStatus status, Instant startedAt, Instant completedAt, String goal, LocalDate start, LocalDate end) {
+        var conn = scope.connection();
+        return conn.preparedQuery(DRAW_KEY).execute(Tuple.of(scope.workspaceId()))
+                .map(rows -> rows.iterator().next())
+                .chain(drawn -> conn.preparedQuery(INSERT).execute(Tuple.from(new Object[] {
+                    id, boardId, drawn.getString("key") + "-S" + drawn.getLong("sprint_seq"), name, status.name(),
+                    toOffset(startedAt), toOffset(completedAt), goal, start, end})))
+                .map(rows -> {
+                    Sprint saved = map(rows.iterator().next());
+                    return Change.of(saved, SprintEvents.created(saved));
+                });
     }
 
     /**
@@ -107,15 +175,15 @@ public class SprintRepository {
 
     /**
      * Completes the board's ACTIVE sprints other than the one with {@code keepKey}, which an import is
-     * about to make active, and that the import does not itself name (it writes those in order), so the single-active index cannot refuse it. Returns the key of each, or
-     * its id for a sprint made in Vectis.
+     * about to make active, and that the import does not itself name (it writes those in order), so the
+     * single-active index cannot refuse it. Returns the key of each.
      */
     public Uni<List<String>> demoteActiveExcept(UUID boardId, String keepKey, List<String> importedKeys, String origin) {
         return log.writeToBoard(boardId, origin, scope -> scope.connection().preparedQuery("""
                         update sprint set status = 'COMPLETED', completed_at = coalesce(completed_at, now())
                          where board_id = $1 and status = 'ACTIVE' and key is distinct from $2
-                           and (key is null or key <> all($3::text[]))
-                        returning coalesce(key, id::text) as label
+                           and key <> all($3::text[])
+                        returning key as label
                         """)
                 .execute(Tuple.of(boardId, keepKey, importedKeys.toArray(String[]::new)))
                 .map(rows -> {
@@ -174,10 +242,20 @@ public class SprintRepository {
     }
 
     /**
-     * The keyed sprints of a workspace's boards, oldest first, with the story points they hold and
+     * The sprints of a workspace's boards, oldest first, with the story points they hold and
      * those of their items in the {@code done} column.
      */
     public Uni<List<SprintSummary>> summariesByWorkspace(UUID workspaceId) {
+        return summaries(workspaceId, null);
+    }
+
+    /** The sprint with this key among the workspace's, as {@link #summariesByWorkspace} reads it, or empty. */
+    public Uni<Optional<SprintSummary>> findSummary(UUID workspaceId, String key) {
+        Objects.requireNonNull(key, "key");
+        return summaries(workspaceId, key).map(found -> found.stream().findFirst());
+    }
+
+    private Uni<List<SprintSummary>> summaries(UUID workspaceId, String key) {
         return pool.preparedQuery("""
                         select s.key, s.name, s.status, s.start_date, s.end_date, s.closed_date, s.goal,
                                coalesce(sum((i.fields ->> 'storyPoints')::double precision), 0) as committed,
@@ -187,11 +265,11 @@ public class SprintRepository {
                           join board b on b.id = s.board_id
                           left join item i on i.sprint_id = s.id
                           left join board_column c on c.id = i.column_id
-                         where b.workspace_id = $1 and s.key is not null
+                         where b.workspace_id = $1 and ($2::text is null or s.key = $2)
                          group by s.id
                          order by coalesce(s.start_date, s.end_date) nulls last, length(s.key), s.key
                         """)
-                .execute(Tuple.of(workspaceId))
+                .execute(Tuple.of(workspaceId, key))
                 .map(rows -> {
                     List<SprintSummary> out = new ArrayList<>(rows.size());
                     rows.forEach(row -> out.add(new SprintSummary(row.getString("key"), row.getString("name"),
@@ -203,17 +281,30 @@ public class SprintRepository {
     }
 
     public Uni<Optional<Sprint>> findById(UUID id) {
-        return pool.preparedQuery(
-                        "select id, board_id, name, status, started_at, completed_at from sprint where id = $1")
+        return pool.preparedQuery("select " + SPRINT_COLUMNS + " from sprint where id = $1")
                 .execute(Tuple.of(id))
-                .map(rows -> rows.rowCount() == 0
-                        ? Optional.<Sprint>empty()
-                        : Optional.of(map(rows.iterator().next())));
+                .map(SprintRepository::first);
+    }
+
+    /** The sprint with this key on one of the workspace's boards, or empty. */
+    public Uni<Optional<Sprint>> findByKey(UUID workspaceId, String key) {
+        return pool.preparedQuery("select " + SPRINT_COLUMNS + """
+                          from sprint
+                         where key = $2 and board_id in (select id from board where workspace_id = $1)
+                        """)
+                .execute(Tuple.of(workspaceId, key))
+                .map(SprintRepository::first);
+    }
+
+    /** The board's open sprint, if it has one: the one ACTIVE sprint the board may hold. */
+    public Uni<Optional<Sprint>> findActive(UUID boardId) {
+        return pool.preparedQuery("select " + SPRINT_COLUMNS + " from sprint where board_id = $1 and status = 'ACTIVE'")
+                .execute(Tuple.of(boardId))
+                .map(SprintRepository::first);
     }
 
     public Uni<List<Sprint>> listByBoard(UUID boardId) {
-        return pool.preparedQuery("""
-                        select id, board_id, name, status, started_at, completed_at
+        return pool.preparedQuery("select " + SPRINT_COLUMNS + """
                           from sprint
                          where board_id = $1
                          order by id
@@ -240,13 +331,29 @@ public class SprintRepository {
      * surfaces as {@link IllegalSprintTransitionException}.
      */
     public Uni<Sprint> start(Sprint sprint) {
-        return pool.preparedQuery(
-                        "update sprint set status = $1, started_at = $2 where id = $3 and status = 'FUTURE'")
-                .execute(Tuple.of(sprint.status().name(), toOffset(sprint.startedAt()), sprint.id()))
-                .onItem().transformToUni(rows -> rows.rowCount() == 0
-                        ? Uni.createFrom().<Sprint>failure(new IllegalSprintTransitionException(
-                                sprint.id(), SprintStatus.FUTURE, sprint.status()))
-                        : Uni.createFrom().item(sprint))
+        return start(sprint, null);
+    }
+
+    /**
+     * {@link #start(Sprint)} through the workspace's event log, appending {@code sprint.started};
+     * answers the sprint as stored. Fails with {@link SourceBoundWorkspaceException} if the
+     * workspace is bound to a backlog source.
+     */
+    public Uni<Sprint> start(Sprint sprint, String origin) {
+        return log.writeToBoard(sprint.boardId(), origin, scope -> scope.owned().connection().preparedQuery("""
+                                update sprint set status = $1, started_at = $2
+                                 where id = $3 and board_id = $4 and status = 'FUTURE'
+                                returning\s""" + SPRINT_COLUMNS)
+                        .execute(Tuple.of(sprint.status().name(), toOffset(sprint.startedAt()), sprint.id(),
+                                sprint.boardId()))
+                        .map(rows -> {
+                            if (rows.rowCount() == 0) {
+                                throw new IllegalSprintTransitionException(sprint.label(), SprintStatus.FUTURE,
+                                        sprint.status());
+                            }
+                            Sprint started = map(rows.iterator().next());
+                            return Change.of(started, SprintEvents.started(started));
+                        }))
                 .onFailure(this::isSingleActiveViolation)
                 .transform(failure -> new ActiveSprintConflictException(sprint.boardId(), failure));
     }
@@ -260,55 +367,93 @@ public class SprintRepository {
     }
 
     /**
-     * Persists an ACTIVE→COMPLETED transition and, in the same transaction, moves the
-     * given item ids to their destination — a sprint, or the backlog if
-     * {@code destinationSprintId} is null. Which items are "unfinished" is not this
-     * repository's decision: {@link Sprint#complete()} deliberately has no notion of
-     * done, since that belongs to the workflow engine. The caller supplies
-     * the exact set.
+     * Persists an ACTIVE→COMPLETED transition, appending {@code sprint.completed}, and, in the same
+     * transaction, moves the given item ids to their destination — a sprint, or the backlog if
+     * {@code destinationSprintId} is null. Which items are "unfinished" is not this method's
+     * decision: {@link Sprint#complete()} deliberately has no notion of done, since that belongs
+     * to the workflow engine. The caller supplies the exact set, or lets
+     * {@link #completeLeaving} pick it under the lock.
      *
      * <p>The {@code where status = 'ACTIVE'} clause guards the same gap as {@link #start}:
      * {@code sprint.complete()} only validates the caller's own in-memory copy, so without
      * this a stale or already-completed sprint would silently re-write (and re-stamp
      * {@code completed_at} on, or move items out from under) the row. A zero rowcount
      * fails the whole transaction with {@link IllegalSprintTransitionException} before any
-     * item move is attempted — nothing is left half-applied.
+     * item move is attempted — nothing is left half-applied. A sprint that has no
+     * {@code closed_date} yet takes the day it is completed.
      *
-     * <p>The item moves are sprint assignments, so the transaction goes through
-     * {@link WorkspaceEventLog#writeToBoard} on the sprint's board, whose workspace is resolved
-     * under the lock: each moved item gets its {@code version} raised and one
-     * {@code item.updated} event, in item id order. Only items of that board move; an id from
-     * another board is left alone, as an unknown id always was, because a sprint scopes the
-     * items of its own board. The destination must be a sprint of the same board that is not
-     * completed, or the whole completion fails with {@link PlacementException}.
+     * <p>The transaction goes through {@link WorkspaceEventLog#writeToBoard} on the sprint's board,
+     * whose workspace is resolved under the lock: {@code sprint.completed} comes first, then each
+     * moved item gets its {@code version} raised and one {@code item.updated} event, in item id
+     * order. Only items of that board move; an id from another board is left alone, as an unknown
+     * id always was, because a sprint scopes the items of its own board. The destination must be a
+     * sprint of the same board that is not completed, or the whole completion fails with
+     * {@link PlacementException}. A workspace bound to a backlog source fails it with
+     * {@link SourceBoundWorkspaceException}.
      */
     public Uni<Sprint> complete(
             Sprint sprint, List<UUID> itemIdsToMove, UUID destinationSprintId, String origin) {
+        return complete(sprint, scope -> Uni.createFrom().item(itemIdsToMove), destinationSprintId, origin);
+    }
+
+    /**
+     * {@link #complete(Sprint, List, UUID, String)}, moving every item of the sprint that is not in
+     * one of {@code finishedColumnIds}: the items still unfinished, read under the workspace lock, so
+     * that an item a concurrent write finishes is not moved out after all.
+     */
+    public Uni<Sprint> completeLeaving(
+            Sprint sprint, List<UUID> finishedColumnIds, UUID destinationSprintId, String origin) {
+        return complete(sprint, scope -> scope.connection().preparedQuery("""
+                        select id from item
+                         where sprint_id = $1 and board_id = $2 and column_id <> all($3::uuid[])
+                         order by id
+                        """)
+                .execute(Tuple.of(sprint.id(), sprint.boardId(), finishedColumnIds.toArray(UUID[]::new)))
+                .map(rows -> {
+                    List<UUID> ids = new ArrayList<>(rows.size());
+                    rows.forEach(row -> ids.add(row.getUUID("id")));
+                    return List.copyOf(ids);
+                }), destinationSprintId, origin);
+    }
+
+    private Uni<Sprint> complete(Sprint sprint, Function<WorkspaceEventLog.Scope, Uni<List<UUID>>> toMove,
+            UUID destinationSprintId, String origin) {
         return log.writeToBoard(sprint.boardId(), origin, scope -> {
-            var conn = scope.connection();
+            var conn = scope.owned().connection();
             return conn.preparedQuery("""
-                            update sprint set status = $1, completed_at = $2
+                            update sprint
+                               set status = $1, completed_at = $2,
+                                   closed_date = coalesce(closed_date, ($2::timestamptz at time zone 'UTC')::date)
                              where id = $3 and board_id = $4 and status = 'ACTIVE'
-                            """)
+                            returning\s""" + SPRINT_COLUMNS)
                     .execute(Tuple.of(
                             sprint.status().name(), toOffset(sprint.completedAt()), sprint.id(), sprint.boardId()))
                     .chain(rows -> {
                         if (rows.rowCount() == 0) {
                             return Uni.createFrom().failure(new IllegalSprintTransitionException(
-                                    sprint.id(), SprintStatus.ACTIVE, sprint.status()));
+                                    sprint.label(), SprintStatus.ACTIVE, sprint.status()));
                         }
-                        if (itemIdsToMove.isEmpty()) {
-                            return Uni.createFrom().item(Change.of(sprint));
-                        }
-                        return checkDestination(conn, sprint.boardId(), destinationSprintId)
-                                .chain(() -> conn.preparedQuery(MOVE_ITEMS)
-                                        .execute(Tuple.of(destinationSprintId, itemIdsToMove.toArray(UUID[]::new),
-                                                scope.workspaceId(), sprint.boardId())))
-                                .map(moved -> new Change<>(sprint, ItemRepository.mapAll(moved).stream()
-                                        .map(item -> ItemEvents.sprintAssigned(item, scope.at()))
-                                        .toList()));
+                        Sprint completed = map(rows.iterator().next());
+                        return toMove.apply(scope).chain(ids -> move(scope, completed, ids, destinationSprintId));
                     });
         });
+    }
+
+    /** Moves {@code ids} to the destination, after {@code sprint.completed}. */
+    private static Uni<Change<Sprint>> move(WorkspaceEventLog.Scope scope, Sprint completed, List<UUID> ids,
+            UUID destinationSprintId) {
+        var conn = scope.connection();
+        if (ids.isEmpty()) {
+            return Uni.createFrom().item(Change.of(completed, SprintEvents.completed(completed)));
+        }
+        return checkDestination(conn, completed.boardId(), destinationSprintId)
+                .chain(() -> conn.preparedQuery(MOVE_ITEMS)
+                        .execute(Tuple.of(destinationSprintId, ids.toArray(UUID[]::new), scope.workspaceId(),
+                                completed.boardId())))
+                .map(moved -> new Change<>(completed, Stream.concat(
+                        Stream.of(SprintEvents.completed(completed)),
+                        ItemRepository.mapAll(moved).stream().map(item -> ItemEvents.sprintAssigned(item, scope.at())))
+                        .toList()));
     }
 
     /** The backlog (null), or a sprint of the same board that is still open. */
@@ -331,12 +476,17 @@ public class SprintRepository {
         return instant == null ? null : instant.atOffset(ZoneOffset.UTC);
     }
 
+    private static Optional<Sprint> first(RowSet<Row> rows) {
+        return rows.rowCount() == 0 ? Optional.empty() : Optional.of(map(rows.iterator().next()));
+    }
+
     private static Sprint map(Row row) {
         OffsetDateTime startedAt = row.getOffsetDateTime("started_at");
         OffsetDateTime completedAt = row.getOffsetDateTime("completed_at");
         return new Sprint(
                 row.getUUID("id"),
                 row.getUUID("board_id"),
+                row.getString("key"),
                 row.getString("name"),
                 SprintStatus.valueOf(row.getString("status")),
                 startedAt == null ? null : startedAt.toInstant(),

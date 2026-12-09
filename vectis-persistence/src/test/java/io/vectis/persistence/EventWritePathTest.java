@@ -143,27 +143,37 @@ class EventWritePathTest {
         assertDescribes(e3, moved);
         assertEquals(cols.get(1).id().toString(), e3.payload().getJsonObject("item").getString("columnId"));
 
-        // Writes that are not item changes append nothing: the event contract has no sprint events.
-        Sprint sprint = sprints.start(sprints.insert(Sprint.create(board.id(), "Sprint 1")).await().indefinitely()
-                .start()).await().indefinitely();
-        assertEquals(3, events(ws).size(), "a sprint insert or start is not an item change");
+        // A sprint's creation and start are one event each, carrying the sprint as stored.
+        Sprint planned = sprints.insert(Sprint.create(board.id(), "Sprint 1")).await().indefinitely();
+        LoggedEvent s1 = assertOneEventAppended(ws, List.of(e1, e2, e3), "sprint.created");
+        assertEquals(planned.key(), s1.payload().getJsonObject("sprint").getString("key"));
+        Sprint sprint = sprints.start(planned.start()).await().indefinitely();
+        LoggedEvent s2 = assertOneEventAppended(ws, List.of(e1, e2, e3, s1), "sprint.started");
+        assertEquals("ACTIVE", s2.payload().getJsonObject("sprint").getString("status"));
 
         Item assigned = items.moveToSprint(moved, sprint.id()).await().indefinitely();
-        LoggedEvent e4 = assertOneEventAppended(ws, List.of(e1, e2, e3), "item.updated");
+        LoggedEvent e4 = assertOneEventAppended(ws, List.of(e1, e2, e3, s1, s2), "item.updated");
         assertEquals(4, assigned.version());
         assertDescribes(e4, assigned);
         assertEquals(List.of("sprintId"), e4.payload().getJsonArray("changed").getList());
 
+        // A completion is its own event, then one per item it moves, in one transaction.
         sprints.complete(sprint.complete(), List.of(assigned.id()), null).await().indefinitely();
-        LoggedEvent e5 = assertOneEventAppended(ws, List.of(e1, e2, e3, e4), "item.updated");
+        List<LoggedEvent> completion = events(ws);
+        assertEquals(8, completion.size(), "sprint.completed and the one item it moved: " + completion);
+        LoggedEvent s3 = completion.get(6);
+        LoggedEvent e5 = completion.get(7);
+        assertEquals(List.of("sprint.completed", "item.updated"), List.of(s3.type(), e5.type()));
+        assertEquals(e5.seq(), head(ws));
         Item returned = items.findById(assigned.id()).await().indefinitely().orElseThrow();
         assertEquals(5, returned.version());
         assertNull(returned.sprintId());
         assertDescribes(e5, returned);
+        assertEquals(xmin("sprint", sprint.id()), s3.xmin(), "the completion and its event are one transaction");
         assertEquals(xmin("sprint", sprint.id()), e5.xmin(), "the completion and its item moves are one transaction");
 
         items.delete(returned, null).await().indefinitely();
-        LoggedEvent e6 = assertOneEventAppended(ws, List.of(e1, e2, e3, e4, e5), "item.deleted");
+        LoggedEvent e6 = assertOneEventAppended(ws, completion, "item.deleted");
         assertEquals(new JsonObject().put("id", returned.id().toString()).put("key", returned.key()).put("version", 6),
                 e6.payload().getJsonObject("item"), "the tombstone is one version above the last representation");
         assertTrue(items.findById(returned.id()).await().indefinitely().isEmpty());
