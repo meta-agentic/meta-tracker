@@ -178,3 +178,53 @@ textarea.vec-form__input {
 .vec-form__readonly {
   margin-top: 8px;
 }
+
+/* ---------- Confirmation dialog ---------- */
+
+.vec-dialog {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(420px, calc(100% - 32px));
+  padding: 20px 24px;
+  border-radius: 12px;
+  border: 1px solid var(--vec-border);
+  background: var(--vec-surface);
+  box-shadow: var(--vec-shadow-lg);
+  transform: translate(-50%, -50%);
+}
+
+.vec-dialog:focus {
+  outline: none;
+}
+
+.vec-dialog__title {
+  font-size: 16px;
+  font-weight: 600;
+}
+
+.vec-dialog__body {
+  font-size: 14px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.vec-dialog__actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.vec-button--danger {
+  border-color: var(--vec-danger);
+  background: var(--vec-danger);
+  color: var(--vec-surface);
+}
+
+.vec-button--danger:hover {
+  background: var(--vec-danger);
+  filter: brightness(1.1);
+}
