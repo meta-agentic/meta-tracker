@@ -46,9 +46,11 @@ import java.util.regex.Pattern;
  * rings nothing.
  *
  * <p>A change made any other way is invisible to every board; every item mutation in
- * {@link ItemRepository} and every sprint creation, start and completion in
- * {@link SprintRepository} go through here. Board and workspace creation append nothing: the
- * event contract has no board or workspace events yet.
+ * {@link ItemRepository}, and the creation, start and completion of a sprint in Vectis in
+ * {@link SprintRepository}, go through here. An import's sprint writes go through here for the
+ * lock but append no event: neither the sprints it creates or updates nor an active sprint it
+ * completes to make room for the source's. Board and workspace creation append nothing: the event
+ * contract has no board or workspace events yet.
  */
 @ApplicationScoped
 public class WorkspaceEventLog {

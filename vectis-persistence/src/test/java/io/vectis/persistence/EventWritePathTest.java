@@ -149,7 +149,7 @@ class EventWritePathTest {
         assertEquals(planned.key(), s1.payload().getJsonObject("sprint").getString("key"));
         Sprint sprint = sprints.start(planned.start()).await().indefinitely();
         LoggedEvent s2 = assertOneEventAppended(ws, List.of(e1, e2, e3, s1), "sprint.started");
-        assertEquals("ACTIVE", s2.payload().getJsonObject("sprint").getString("status"));
+        assertEquals("ACTIVE", s2.payload().getJsonObject("sprint").getString("state"));
 
         Item assigned = items.moveToSprint(moved, sprint.id()).await().indefinitely();
         LoggedEvent e4 = assertOneEventAppended(ws, List.of(e1, e2, e3, s1, s2), "item.updated");

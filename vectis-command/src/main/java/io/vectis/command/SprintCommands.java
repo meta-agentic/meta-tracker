@@ -2,7 +2,9 @@
 package io.vectis.command;
 
 import io.smallrye.mutiny.Uni;
+import io.vectis.domain.Board;
 import io.vectis.domain.BoardColumn;
+import io.vectis.domain.Item;
 import io.vectis.domain.Sprint;
 import io.vectis.domain.SprintStatus;
 import io.vectis.domain.template.Violation;
@@ -25,7 +27,6 @@ import io.vectis.persistence.WorkspaceSummary;
 import jakarta.enterprise.context.ApplicationScoped;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
@@ -42,10 +43,10 @@ import java.util.function.Function;
  * the item's version ({@link VersionRequiredException}); the sprint and the item exist
  * ({@link UnknownKeyException}); the item is still at that version ({@link StaleVersionException});
  * the values keep the rules ({@link CommandRejectedException}); the sprint's state allows it
- * ({@link IllegalSprintTransitionException}, {@link ActiveSprintConflictException},
- * {@link SprintScopeException}). The write checks the binding, the state and the version again
- * under the workspace lock, so a change that lands between the check and the write is refused the
- * same way.
+ * ({@link SprintStateConflictException}, {@link SprintScopeException}). The write checks the
+ * binding, the state and the version again under the workspace lock, so a change that lands between
+ * the check and the write is refused the same way, in the same words: the persistence layer's
+ * refusals are translated here, and none of its exceptions reaches the caller.
  *
  * <p>Each write appends its events in its own transaction, tagged with the command's
  * {@code origin}: {@code sprint.created}, {@code sprint.started}, {@code sprint.completed} followed
@@ -86,7 +87,8 @@ public class SprintCommands {
                             command.goal(), command.start(), command.end());
                     return sprints.create(draft, command.origin()).chain(saved -> summary(ws, saved.key()));
                 }))
-                .onFailure().transform(refusal(command.workspace(), null, null, null));
+                .onFailure().transform(refusal(command.workspace(), null, null, placement -> rejected(List.of(
+                        ItemRules.violation("board", "the board left workspace " + command.workspace())))));
     }
 
     /** Starts a planned sprint, if its board has no active one, and answers it as written. */
@@ -95,38 +97,48 @@ public class SprintCommands {
                 .chain(target -> {
                     Sprint sprint = target.sprint();
                     if (sprint.status() != SprintStatus.FUTURE) {
-                        throw new IllegalSprintTransitionException("sprint " + sprint.key() + " is " + state(sprint)
-                                + "; only a planned sprint starts");
+                        throw SprintStateConflictException.notPlanned(sprint.key(), sprint.status());
                     }
                     return sprints.findActive(sprint.boardId())
                             .invoke(active -> active.ifPresent(other -> {
-                                throw activeConflict(sprint.key(), other.key());
+                                throw SprintStateConflictException.activeOnBoard(sprint.key(), other.key());
                             }))
                             .chain(() -> sprints.start(sprint.start(), command.origin()))
+                            .onFailure(IllegalSprintTransitionException.class).transform(failure ->
+                                    SprintStateConflictException.notPlanned(sprint.key(),
+                                            ((IllegalSprintTransitionException) failure).actual()))
+                            .onFailure(ActiveSprintConflictException.class).recoverWithUni(failure ->
+                                    activeOnBoard(sprint, ((ActiveSprintConflictException) failure).activeKey()))
                             .chain(started -> summary(target.workspace(), started.key()));
                 })
-                .onFailure().transform(refusal(command.workspace(), command.sprint(), null, null));
+                .onFailure().transform(refusal(command.workspace(), null, null, null));
     }
 
     /**
      * Completes the active sprint and moves its unfinished items to {@code moveTo}, or to the
      * backlog: every item of the sprint that is not in an end state of the workspace's workflow. An
-     * item that ended without being delivered is finished, so it stays.
+     * item that ended without being delivered is finished, so it stays. {@code moveTo} is a value of
+     * the command, so it is checked before the sprint's state.
      */
     public Uni<SprintSummary> complete(CompleteSprint command) {
         return target(command.workspace(), command.sprint())
-                .chain(target -> {
+                .chain(target -> destination(target, command.moveTo()).chain(destination -> {
                     Sprint sprint = target.sprint();
                     if (sprint.status() != SprintStatus.ACTIVE) {
-                        throw new IllegalSprintTransitionException("sprint " + sprint.key() + " is " + state(sprint)
-                                + "; only the active sprint completes");
+                        throw SprintStateConflictException.notActive(sprint.key(), sprint.status());
                     }
-                    return destination(target, command.moveTo())
-                            .chain(destination -> finishedColumns(target).chain(finished -> sprints.completeLeaving(
-                                    sprint.complete(), finished, destination.orElse(null), command.origin())))
+                    return finishedColumns(target)
+                            .chain(finished -> sprints.completeLeaving(sprint.complete(), finished,
+                                    destination.orElse(null), command.origin()))
+                            .onFailure(IllegalSprintTransitionException.class).transform(failure ->
+                                    SprintStateConflictException.notActive(sprint.key(),
+                                            ((IllegalSprintTransitionException) failure).actual()))
+                            .onFailure(PlacementException.class).recoverWithUni(failure ->
+                                    destination(target, command.moveTo()).chain(() -> Uni.createFrom()
+                                            .failure(destinationClosed())))
                             .chain(completed -> summary(target.workspace(), completed.key()));
-                })
-                .onFailure().transform(refusal(command.workspace(), command.sprint(), null, null));
+                }))
+                .onFailure().transform(refusal(command.workspace(), null, null, placement -> destinationClosed()));
     }
 
     /** Puts the item in the sprint, or takes it out to the backlog, and answers the item as written. */
@@ -148,12 +160,29 @@ public class SprintCommands {
                                 return checkScope(ws, sprint, placed, command.in())
                                         .chain(() -> items.moveToSprint(placed.item(),
                                                 command.in() ? sprint.id() : null, version, command.origin()))
+                                        .onFailure(PlacementException.class).recoverWithUni(failure ->
+                                                rescope(ws, command))
                                         .map(saved -> new PlacedItem(saved, placed.boardKey(), placed.columnKey(),
                                                 saved.sprintId() == null ? null : sprint.key()));
                             }));
                 })
-                .onFailure().transform(refusal(command.workspace(), command.sprint(), command.item(),
-                        command.expectedVersion()));
+                .onFailure().transform(refusal(command.workspace(), command.item(), command.expectedVersion(),
+                        placement -> scopeChanged(command.sprint(), command.item())));
+    }
+
+    /**
+     * The refusal of a scope change the write found no longer allowed, after the command's own
+     * checks passed: the sprint or the item changed in between, so they are read and checked again,
+     * and the check that fails now answers in its own words.
+     */
+    private Uni<Item> rescope(WorkspaceSummary ws, ScopeItem command) {
+        return sprint(ws, command.sprint()).chain(sprint -> items.findPlaced(ws.id(), command.item())
+                .chain(found -> {
+                    PlacedItem placed = found.orElseThrow(
+                            () -> StaleVersionException.deleted(command.item(), command.expectedVersion()));
+                    return checkScope(ws, sprint, placed, command.in());
+                }))
+                .chain(() -> Uni.createFrom().failure(scopeChanged(command.sprint(), command.item())));
     }
 
     /**
@@ -228,10 +257,9 @@ public class SprintCommands {
                 .chain(found -> found.map(config -> chains.effective(config).map(Optional::of))
                         .orElseGet(() -> Uni.createFrom().item(Optional.<Map<String, Object>>empty())))
                 .map(effective -> effective.map(FormConfig::of))
-                .chain(form -> boards.findByWorkspace(target.workspace().id()).map(all -> all.stream()
-                        .map(KeyedBoard::board)
-                        .filter(b -> b.id().equals(target.sprint().boardId()))
-                        .flatMap(b -> b.columns().stream())
+                .chain(form -> boards.findById(target.sprint().boardId()).map(board -> board.stream()
+                        .map(Board::columns)
+                        .flatMap(List::stream)
                         .filter(column -> form.map(f -> f.state(column.key()).ended()).orElse(false))
                         .map(BoardColumn::id)
                         .toList()));
@@ -280,38 +308,43 @@ public class SprintCommands {
         return new CommandRejectedException("the sprint breaks the workspace's rules", violations);
     }
 
-    private static ActiveSprintConflictException activeConflict(String sprint, String active) {
-        return new ActiveSprintConflictException("sprint " + sprint + " cannot start: sprint " + active
-                + " is active on its board, and a board has one active sprint; complete " + active + " first");
+    /**
+     * The start's refusal when the write found another sprint active on the board, by key; the
+     * board's active sprint is read if the store could not name it.
+     */
+    private Uni<Sprint> activeOnBoard(Sprint sprint, String activeKey) {
+        Uni<String> active = activeKey != null ? Uni.createFrom().item(activeKey)
+                : sprints.findActive(sprint.boardId()).map(found -> found.map(Sprint::key).orElse(null));
+        return active.chain(key -> Uni.createFrom().failure(
+                SprintStateConflictException.activeOnBoard(sprint.key(), key)));
     }
 
-    /** "planned", "active" or "completed". */
-    private static String state(Sprint sprint) {
-        return switch (sprint.status()) {
-            case FUTURE -> "planned";
-            case ACTIVE, COMPLETED -> sprint.status().name().toLowerCase(Locale.ROOT);
-        };
+    /** A {@code moveTo} that was open when checked and is not when the completion writes. */
+    private static CommandRejectedException destinationClosed() {
+        return rejected(List.of(ItemRules.violation("moveTo",
+                "the sprint the unfinished items go to is no longer open")));
+    }
+
+    private static SprintScopeException scopeChanged(String sprint, String item) {
+        return new SprintScopeException("the scope of sprint " + sprint + " or the sprint of item " + item
+                + " changed meanwhile; read them again");
     }
 
     /**
-     * What the persistence layer's refusals mean to the command's caller, named by keys: the write
-     * checks the binding, the sprint's state and the item's version again under the lock.
+     * What the persistence layer's remaining refusals mean to the command's caller, named by keys:
+     * the write checks the binding and the item's version again under the lock, and {@code placement},
+     * if the command places anything, names a placement the write refused that the command's own
+     * checks let through.
      */
-    private static Function<Throwable, Throwable> refusal(String workspace, String sprint, String item,
-                                                          Long expected) {
+    private static Function<Throwable, Throwable> refusal(String workspace, String item, Long expected,
+            Function<PlacementException, CommandException> placement) {
         return failure -> switch (failure) {
             case CommandException known -> known;
             case SourceBoundWorkspaceException bound -> new ReadOnlyWorkspaceException(workspace, bound.source());
-            case ActiveSprintConflictException race when race.getCause() != null ->
-                    new ActiveSprintConflictException("sprint " + sprint + " cannot start: another sprint became active"
-                            + " on its board first, and a board has one active sprint");
             case ItemVersionConflictException stale -> StaleVersionException.changed(item, stale.expected(),
                     stale.actual());
             case ItemNotFoundException _ when expected != null -> StaleVersionException.deleted(item, expected);
-            case PlacementException _ when item != null -> new SprintScopeException("the scope of sprint " + sprint
-                    + " or the sprint of item " + item + " changed meanwhile; read them again");
-            case PlacementException _ -> new CommandRejectedException("the sprint breaks the workspace's rules",
-                    List.of(ItemRules.violation("moveTo", "the sprint the unfinished items go to is no longer open")));
+            case PlacementException misplaced when placement != null -> placement.apply(misplaced);
             default -> failure;
         };
     }

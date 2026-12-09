@@ -217,7 +217,8 @@ public class ItemRepository {
      * an upsert on {@code (workspace_id, key)}, so running it again with the same items writes
      * nothing, and an item that changed in the source changes its own row alone, one version up.
      * Rank is written when an item is created and kept afterwards. Items the import does not
-     * name are left as they are.
+     * name are left as they are. An item goes into the sprint its sprint key names only if an import
+     * brought that sprint: a sprint made in Vectis never takes an imported item.
      *
      * <p>One {@code resync} event with reason {@code bulk} follows a run that wrote anything, and
      * none a run that wrote nothing. A column key that is not on the board is a
@@ -260,7 +261,7 @@ public class ItemRepository {
                                     insert into item (id, workspace_id, board_id, column_id, key, title, rank, fields,
                                                       sprint_id)
                                     select x.id, $1, $2, x.column_id, x.key, x.title, x.rank, x.fields::jsonb,
-                                           (select s.id from sprint s where s.board_id = $2 and s.key = x.sprint_key)
+                                           (select s.id from sprint s where s.board_id = $2 and s.key = x.sprint_key and s.imported)
                                       from unnest($3::uuid[], $4::uuid[], $5::text[], $6::text[], $7::text[], $8::text[],
                                                   $9::text[])
                                            as x (id, column_id, key, title, rank, fields, sprint_key)

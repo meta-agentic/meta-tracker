@@ -189,9 +189,47 @@ class SprintWritePathTest {
         JsonObject event = lastEvent(f);
         assertEquals("sprint.created", event.getString("type"));
         assertEquals(new JsonObject().put("id", sprint.id().toString()).put("key", sprint.key())
-                        .put("boardId", f.board().id().toString()).put("name", "First").put("status", "FUTURE")
+                        .put("boardId", f.board().id().toString()).put("name", "First").put("state", "FUTURE")
+                        .putNull("goal").putNull("start").putNull("end").putNull("closed")
                         .putNull("startedAt").putNull("completedAt"),
                 event.getJsonObject("sprint"));
+    }
+
+    @Test
+    void theCreatedEventCarriesTheGoalAndPlannedDays() {
+        Fixture f = newWorkspace();
+        sprints.create(new NewSprint(f.workspace().id(), f.board().id(), "Planned", "Ship it",
+                LocalDate.parse("2026-12-14"), LocalDate.parse("2026-12-27")), null).await().indefinitely();
+        JsonObject sprint = lastEvent(f).getJsonObject("sprint");
+        assertEquals(List.of("Ship it", "2026-12-14", "2026-12-27"),
+                List.of(sprint.getString("goal"), sprint.getString("start"), sprint.getString("end")));
+    }
+
+    @Test
+    void theCompletedEventCarriesTheDayItClosed() {
+        Fixture f = newWorkspace();
+        Sprint completed = sprints.complete(active(f).complete(), List.of(), null).await().indefinitely();
+        assertEquals(completed.completedAt().atZone(java.time.ZoneOffset.UTC).toLocalDate().toString(),
+                lastEvent(f).getJsonObject("sprint").getString("closed"));
+    }
+
+    @Test
+    void theStartStampsTheDayItStartedOnASprintWithoutAPlannedStart() {
+        Fixture f = newWorkspace();
+        Sprint started = active(f);
+        SprintSummary summary = sprints.findSummary(f.workspace().id(), started.key()).await().indefinitely()
+                .orElseThrow();
+        assertEquals(started.startedAt().atZone(java.time.ZoneOffset.UTC).toLocalDate(), summary.start());
+    }
+
+    @Test
+    void theStartKeepsAPlannedStart() {
+        Fixture f = newWorkspace();
+        Sprint planned = sprints.create(new NewSprint(f.workspace().id(), f.board().id(), "Planned", null,
+                LocalDate.parse("2020-01-06"), null), null).await().indefinitely();
+        sprints.start(planned.start(), null).await().indefinitely();
+        assertEquals(LocalDate.parse("2020-01-06"), sprints.findSummary(f.workspace().id(), planned.key())
+                .await().indefinitely().orElseThrow().start());
     }
 
     @Test
@@ -200,7 +238,7 @@ class SprintWritePathTest {
         active(f);
         JsonObject event = lastEvent(f);
         assertEquals(List.of("sprint.started", "ACTIVE"),
-                List.of(event.getString("type"), event.getJsonObject("sprint").getString("status")));
+                List.of(event.getString("type"), event.getJsonObject("sprint").getString("state")));
         assertNotNull(event.getJsonObject("sprint").getString("startedAt"));
     }
 
@@ -211,7 +249,7 @@ class SprintWritePathTest {
         sprints.complete(sprint.complete(), List.of(), null, "tab-1").await().indefinitely();
         JsonObject event = lastEvent(f);
         assertEquals(List.of("sprint.completed", "COMPLETED", "tab-1"), List.of(event.getString("type"),
-                event.getJsonObject("sprint").getString("status"), event.getString("origin")));
+                event.getJsonObject("sprint").getString("state"), event.getString("origin")));
     }
 
     @Test

@@ -155,7 +155,7 @@ Envelope, the same for every event, keys in this order:
 
 | Field | Meaning |
 |---|---|
-| `type` | `item.created`, `item.updated`, `item.moved`, `item.deleted`, `configuration.changed`, `resync`; since, additively, `sprint.created`, `sprint.started` and `sprint.completed`, each carrying the sprint as stored (`id`, `key`, `boardId`, `name`, `status`, `startedAt`, `completedAt`). Also the SSE `event` field. A new type is additive; clients ignore types they do not know. A breaking change goes to a new API version. |
+| `type` | `item.created`, `item.updated`, `item.moved`, `item.deleted`, `configuration.changed`, `resync`; since, additively, `sprint.created`, `sprint.started` and `sprint.completed` for a sprint made in Vectis, each carrying the sprint's full post-change state under `sprint`: the fields of the HTTP view of a sprint (`key`, `name`, `state`, `goal`, `start`, `end`, `closed`) and `id`, `boardId`, `startedAt`, `completedAt`. An import's sprint writes append none. Also the SSE `event` field. A new type is additive; clients ignore types they do not know. A breaking change goes to a new API version. |
 | `workspaceId` | The workspace's id, not its key: keys can be re-keyed live (R-CORE-6). |
 | `seq` | Position in the workspace's stream: gap-free, increasing, commit order. The SSE `id` is `<epoch>.<seq>` (see [Rules](#rules)), so `Last-Event-ID` carries it back; the prototype's frames below show the bare `seq`. |
 | `at` | Transaction start time of the change, UTC, microseconds. Display only: it is not monotonic in `seq`, and nothing orders by it. |

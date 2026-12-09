@@ -29,12 +29,17 @@ import java.sql.DriverManager;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
+import java.time.Duration;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.eclipse.microprofile.config.Config;
@@ -245,7 +250,7 @@ class SprintWriteApiTest {
         start(ws, create(ws, "Go"));
         JsonObject event = events(ws).getLast();
         assertEquals(List.of("sprint.started", "ACTIVE"),
-                List.of(event.getString("type"), event.getJsonObject("sprint").getString("status")));
+                List.of(event.getString("type"), event.getJsonObject("sprint").getString("state")));
     }
 
     @Test
@@ -360,9 +365,12 @@ class SprintWriteApiTest {
                 .body("detail", equalTo("sprint " + sprint + " is " + state + "; only the active sprint completes"));
     }
 
-    /** A {@code moveTo} that names no open sprint of the board: unknown, the sprint itself, or completed. */
+    /**
+     * A {@code moveTo} that names no open sprint of the board: unknown, the sprint itself, completed,
+     * or an open sprint of another board.
+     */
     @ParameterizedTest
-    @ValueSource(strings = {"unknown", "itself", "completed"})
+    @ValueSource(strings = {"unknown", "itself", "completed", "another board"})
     void completingIntoASprintThatCannotTakeTheItemsIsA422(String target) {
         Seeded ws = workspace();
         String closed = create(ws, "Closed");
@@ -370,14 +378,27 @@ class SprintWriteApiTest {
         complete(ws, closed);
         String sprint = create(ws, "Ending");
         start(ws, sprint);
+        board(ws.workspaceId(), "Second", SCRUM_COLUMNS);
+        String elsewhere = json().body("{\"board\": \"" + ws.key() + "-2\"}").post(sprintsPath(ws.key()))
+                .then().statusCode(201).extract().path("key");
         String moveTo = switch (target) {
             case "unknown" -> ws.key() + "-S99";
             case "itself" -> sprint;
-            default -> closed;
+            case "completed" -> closed;
+            default -> elsewhere;
         };
         problem(json().body("{\"moveTo\": \"" + moveTo + "\"}").post(sprintPath(ws.key(), sprint) + "/complete"), 422)
                 .body("violations.field", contains("moveTo"));
         given().get(sprintPath(ws.key(), sprint)).then().body("state", equalTo("ACTIVE"));
+    }
+
+    /** The values of a command are checked before the sprint's state, as for every sprint write. */
+    @Test
+    void aBrokenMoveToIsA422EvenOnASprintThatIsNotActive() {
+        Seeded ws = workspace();
+        String sprint = create(ws, "Planned");
+        problem(json().body("{\"moveTo\": \"" + ws.key() + "-S99\"}").post(sprintPath(ws.key(), sprint) + "/complete"),
+                422).body("violations.field", contains("moveTo"));
     }
 
     // --- PUT and DELETE .../sprints/{sprint}/items/{item} --------------------------------------
@@ -501,6 +522,67 @@ class SprintWriteApiTest {
                 + "-1"), 409).body("detail", equalTo("item " + ws.key() + "-1 is not in sprint " + sprint));
     }
 
+    // --- two writes that race -------------------------------------------------------------------
+
+    /*
+     * Each request below passes the command's own checks before it reaches the workspace lock, which
+     * a third connection holds until both wait on it; the first then writes, and the second finds
+     * under the lock what the first changed. Its refusal reads as it would had it come second.
+     */
+
+    @Test
+    void twoCompletionsOfOneSprintGetOneSuccessAndOne409AndOneEvent() throws Exception {
+        Seeded ws = workspace();
+        String sprint = create(ws, "Raced");
+        start(ws, sprint);
+        List<Response> answers = race(ws, () -> given().post(sprintPath(ws.key(), sprint) + "/complete"),
+                () -> given().post(sprintPath(ws.key(), sprint) + "/complete"));
+        answers.getFirst().then().statusCode(200);
+        problem(answers.getLast(), 409)
+                .body("detail", equalTo("sprint " + sprint + " is completed; only the active sprint completes"));
+        assertEquals(1, events(ws).stream().filter(e -> e.getString("type").equals("sprint.completed")).count());
+    }
+
+    @Test
+    void twoStartsOnOneBoardGetOneSuccessAndOne409NamingTheSprintThatWon() throws Exception {
+        Seeded ws = workspace();
+        String first = create(ws, "First");
+        String second = create(ws, "Second");
+        List<Response> answers = race(ws, () -> given().post(sprintPath(ws.key(), first) + "/start"),
+                () -> given().post(sprintPath(ws.key(), second) + "/start"));
+        answers.getFirst().then().statusCode(200);
+        problem(answers.getLast(), 409).body("detail", equalTo("sprint " + second + " cannot start: sprint " + first
+                + " is active on its board, and a board has one active sprint; complete " + first + " first"));
+    }
+
+    @Test
+    void anItemAddedWhileTheSprintCompletesIsA409AndStaysInTheBacklog() throws Exception {
+        Seeded ws = workspace();
+        String sprint = create(ws, "Raced");
+        start(ws, sprint);
+        String item = ws.key() + "-1";
+        item(ws, item, "todo");
+        List<Response> answers = race(ws, () -> given().post(sprintPath(ws.key(), sprint) + "/complete"),
+                () -> given().header("If-Match", "\"1\"").put(sprintPath(ws.key(), sprint) + "/items/" + item));
+        answers.getFirst().then().statusCode(200);
+        problem(answers.getLast(), 409)
+                .body("detail", equalTo("sprint " + sprint + " is completed; its scope no longer changes"));
+        assertEquals(null, sprintOf(ws, item));
+    }
+
+    @Test
+    void anItemDeletedWhileItIsAddedIsA412() throws Exception {
+        Seeded ws = workspace();
+        String sprint = create(ws, "Raced");
+        String item = ws.key() + "-1";
+        item(ws, item, "todo");
+        List<Response> answers = race(ws,
+                () -> given().header("If-Match", "\"1\"").delete("/api/v1/workspaces/" + ws.key() + "/items/" + item),
+                () -> given().header("If-Match", "\"1\"").put(sprintPath(ws.key(), sprint) + "/items/" + item));
+        answers.getFirst().then().statusCode(204);
+        problem(answers.getLast(), 412).body("detail", equalTo("item " + item + " was deleted after version 1"));
+    }
+
     // --- a workspace bound to a backlog source -------------------------------------------------
 
     @ParameterizedTest
@@ -571,6 +653,42 @@ class SprintWriteApiTest {
             sql("update workspace set source = 'vault' where id = ?", ws.workspaceId());
         }
         return new Seeded(ws.key(), ws.workspaceId(), ws.boardId(), planned, active, item, scoped, elsewhere);
+    }
+
+    /**
+     * Sends {@code first}, then {@code second}, while a third connection holds the workspace row, and
+     * releases it once both wait on it, so they write in that order; answers both.
+     */
+    private static List<Response> race(Seeded ws, Supplier<Response> first, Supplier<Response> second)
+            throws Exception {
+        try (Connection blocker = connection()) {
+            blocker.setAutoCommit(false);
+            try (PreparedStatement lock = blocker.prepareStatement("select 1 from workspace where id = ? for update")) {
+                lock.setObject(1, ws.workspaceId());
+                lock.executeQuery().close();
+            }
+            CompletableFuture<Response> one = CompletableFuture.supplyAsync(first);
+            awaitLockWaiters(1);
+            CompletableFuture<Response> two = CompletableFuture.supplyAsync(second);
+            awaitLockWaiters(2);
+            blocker.commit();
+            return List.of(one.get(30, TimeUnit.SECONDS), two.get(30, TimeUnit.SECONDS));
+        }
+    }
+
+    /** Waits until {@code n} sessions of this database wait on a lock. */
+    private static void awaitLockWaiters(int n) throws InterruptedException {
+        Instant deadline = Instant.now().plus(Duration.ofSeconds(20));
+        while (Instant.now().isBefore(deadline)) {
+            if (Integer.parseInt(query("""
+                    select count(*)::text from pg_stat_activity
+                     where datname = current_database() and wait_event_type = 'Lock'
+                    """).getFirst()) >= n) {
+                return;
+            }
+            Thread.sleep(20);
+        }
+        throw new AssertionError(n + " writers never waited on the workspace lock");
     }
 
     private static String sprintsPath(String ws) {
