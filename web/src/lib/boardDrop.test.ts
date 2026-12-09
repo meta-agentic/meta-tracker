@@ -1,8 +1,9 @@
 import type { Issue } from "../store/types";
-import { dropTarget, orderBetween, type DropOver } from "./boardDrop";
+import { dropTarget, orderBetween, orderForRank, type DropOver } from "./boardDrop";
 
-function card(id: string, order: number): Issue {
+function card(id: string, order: number, rank?: string): Issue {
   return {
+    ...(rank === undefined ? {} : { rank }),
     id, key: id, boardId: "B", epicId: null, columnId: "", title: id, order,
     startDate: null, dueDate: null, storyPoints: null, type: "story", labels: [], priority: null,
     description: null, dependsOn: [], relates: [],
@@ -54,5 +55,27 @@ describe("orderBetween", () => {
     ["in an empty column", null, null, 0],
   ] as const)("%s", (_, before, after, expected) => {
     expect(orderBetween(before, after)).toBe(expected);
+  });
+});
+
+describe("orderForRank", () => {
+  const column = [card("K-1", 0, "1"), card("K-2", 1, "10"), card("K-4", 2, "b")];
+
+  it.each([
+    ["before every rank", "0", "K-9", -1],
+    ["between two ranks", "a", "K-9", 1.5],
+    ["after every rank", "c", "K-9", 3],
+    ["on a tied rank, with a key that sorts after", "10", "K-3", 1.5],
+    ["on a tied rank, with a key that sorts before", "10", "K-0", 0.5],
+  ] as const)("%s", (_, rank, key, expected) => {
+    expect(orderForRank(column, rank, key)).toBe(expected);
+  });
+
+  it("is 0 in an empty column", () => {
+    expect(orderForRank([], "a", "K-9")).toBe(0);
+  });
+
+  it("is null when a card carries no rank", () => {
+    expect(orderForRank([card("K-1", 0, "1"), card("K-2", 1)], "a", "K-9")).toBeNull();
   });
 });

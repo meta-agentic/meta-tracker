@@ -1,17 +1,19 @@
-import { useEffect, useMemo } from "react";
+import { lazy, Suspense, useEffect, useMemo } from "react";
 import { useTranslation } from "react-i18next";
 import { useWorkspaceStore } from "../store/workspaceStore";
 import { boardColumns, selectActiveBoard } from "../store/selectors";
 import { dict } from "../store/dict";
 import { rememberBoardColumnCount } from "../store/boardShape";
 import { filterIssues, isFilterActive, useBoardFilter } from "../store/boardFilter";
-import type { ID, Issue } from "../store/types";
+import type { Board, Epic, ID, Issue } from "../store/types";
 import { useItemWrites } from "../forms/itemWritesContext";
 import { BoardColumn } from "./BoardColumn";
-import { EditableBoard } from "./EditableBoard";
 import { IssueCard } from "./IssueCard";
 import { BoardIcon, SearchIcon } from "./icons";
 import { EmptyState } from "./states";
+
+// The drag library loads with the first board a client may write to: a read-only board never needs it.
+const EditableBoard = lazy(() => import("./EditableBoard").then((module) => ({ default: module.EditableBoard })));
 
 export interface BoardViewProps {
   onOpenIssue: (issueId: ID) => void;
@@ -92,19 +94,34 @@ export function BoardView({ onOpenIssue, only }: BoardViewProps) {
   // A workspace a client may write to takes drags, renames and deletes; one
   // bound to its source, or whose writability is not known yet, shows the cards
   // alone. So does the Sprint tab (`only`), which shows a sprint read-only.
+  const cards = <CardsBoard board={board} columns={columns} epicsById={epicsById} onOpenIssue={onOpenIssue} />;
   if (only === undefined && writes !== null && writes.readOnly === false && writes.configuration !== null) {
+    // Until the editable board has loaded, the cards show as they are, without their handles.
     return (
-      <EditableBoard
-        board={board}
-        columns={columns}
-        epicsById={epicsById}
-        writes={writes}
-        cfg={writes.configuration}
-        onOpenIssue={onOpenIssue}
-      />
+      <Suspense fallback={cards}>
+        <EditableBoard
+          board={board}
+          columns={columns}
+          epicsById={epicsById}
+          writes={writes}
+          cfg={writes.configuration}
+          onOpenIssue={onOpenIssue}
+        />
+      </Suspense>
     );
   }
+  return cards;
+}
 
+interface CardsBoardProps {
+  board: Board;
+  columns: Record<ID, Issue[]>;
+  epicsById: Record<ID, Epic>;
+  onOpenIssue: (issueId: ID) => void;
+}
+
+/** The board's cards, to read and open: no drag, rename or delete. */
+function CardsBoard({ board, columns, epicsById, onOpenIssue }: CardsBoardProps) {
   return (
     <div className="vec-board">
       {board.columns.map((column) => (

@@ -65,6 +65,7 @@
   "board.deleteBody": "«{{title}}» verrà eliminato per tutti in questo spazio di lavoro. L'operazione non si può annullare.",
   "board.deleteConfirm": "Elimina",
   "board.deleteStale": "Qualcun altro ha modificato questo elemento da quando la bacheca è stata caricata. Ora la bacheca mostra le sue modifiche: controllale prima di eliminarlo.",
+  "board.rankKept": "{{key}} è stato spostato in {{column}}, ma non nel punto in cui è stato rilasciato: lì non c'era spazio per ordinarlo, quindi mantiene il suo posto precedente nell'ordine della colonna.",
 
   "card.pointsLabel_one": "{{points}} story point",
   "card.pointsLabel_many": "{{points}} story point",

@@ -10,12 +10,20 @@ const vectis = process.env.VECTIS_URL ?? 'http://localhost:8080';
 
 test.describe.configure({ mode: 'serial' });
 
+/** A card's button: its name reads its type, its key and its title, in that order. */
+const CARD = /^\S+ [A-Z]+-\d+ /;
+
 function column(page: Page, name: string) {
-  return page.locator('section.vec-column').filter({ has: page.getByRole('heading', { name, exact: true }) });
+  return page.getByRole('region', { name, exact: true });
 }
 
-function card(page: Page, title: string) {
-  return page.locator('button.vec-card', { hasText: title });
+function cards(scope: Page | Locator) {
+  return scope.getByRole('button', { name: CARD });
+}
+
+function card(scope: Page | Locator, title: string) {
+  const escaped = title.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return scope.getByRole('button', { name: new RegExp(`${CARD.source}${escaped}`) });
 }
 
 async function item(page: Page, key: string) {
@@ -31,9 +39,9 @@ async function drag(page: Page, from: Locator, x: number, y: number) {
   await page.mouse.move(box.x + box.width / 2 + 12, box.y + box.height / 2, { steps: 4 });
   await page.mouse.move(x, y, { steps: 20 });
   await page.mouse.up();
-  // The drag sensor swallows clicks for 50 ms after a drop, as it does the click the drop itself
-  // would cause; a person never clicks that fast, a test does.
-  await page.waitForTimeout(100);
+  // The drag is over once the card that followed the pointer has settled and gone. The sensor
+  // swallows clicks for 50 ms after a drop; that settling takes longer, so a click after it counts.
+  await expect(page.locator('.vec-card-overlay')).toHaveCount(0);
 }
 
 test('scrum: a card dragged between two cards of another column lands there, and stays there after a reload', async ({ page }) => {
@@ -45,12 +53,12 @@ test('scrum: a card dragged between two cards of another column lands there, and
   await drag(page, card(page, 'Drag me to To Do'), target.x + target.width / 2, target.y + target.height * 0.25);
 
   const order = ['First to do', 'Drag me to To Do', 'Second to do'];
-  await expect(column(page, 'To Do').locator('button.vec-card')).toHaveText(order.map((t) => new RegExp(t)));
+  await expect(cards(column(page, 'To Do'))).toHaveText(order.map((t) => new RegExp(t)));
   await expect.poll(async () => (await (await item(page, 'DND-1')).json()).version).toBe(2);
   expect(await (await item(page, 'DND-1')).json()).toMatchObject({ column: 'todo', rank: 'ai' });
 
   await page.reload();
-  await expect(column(page, 'To Do').locator('button.vec-card')).toHaveText(order.map((t) => new RegExp(t)));
+  await expect(cards(column(page, 'To Do'))).toHaveText(order.map((t) => new RegExp(t)));
 });
 
 test('scrum: a card moves from the keyboard, and each step is announced', async ({ page }) => {
@@ -62,12 +70,16 @@ test('scrum: a card moves from the keyboard, and each step is announced', async 
   await handle.focus();
   await page.keyboard.press('Space');
   await expect(live).toHaveText('Picked up DND-2, in Backlog at position 1.');
-  await page.keyboard.press('ArrowRight');
-  await expect(live).toHaveText(/^DND-2 is over To Do, at position \d\.$/);
+  // Just after the pick-up the board measures where its columns are; until it has, an arrow key
+  // has nowhere to go and does nothing. A person is never that quick; a test presses again.
+  await expect(async () => {
+    await page.keyboard.press('ArrowRight');
+    await expect(live).toHaveText(/^DND-2 is over To Do, at position \d\.$/, { timeout: 1000 });
+  }).toPass();
   await page.keyboard.press('Space');
   await expect(live).toHaveText(/^DND-2 dropped in To Do at position \d\.$/);
 
-  await expect(column(page, 'To Do').locator('button.vec-card', { hasText: 'Move me from the keyboard' })).toBeVisible();
+  await expect(card(column(page, 'To Do'), 'Move me from the keyboard')).toBeVisible();
   await expect.poll(async () => (await (await item(page, 'DND-2')).json()).column).toBe('todo');
 });
 
@@ -77,6 +89,8 @@ test('scrum: a card dropped under the last card a long column shows joins the on
   await page.goto(`${vectis}/?ws=DND`);
   const review = column(page, 'In Review');
   await expect(review.getByText('+5 more')).toBeVisible();
+  // The cards take a drag once the editable board has loaded: their handles say so.
+  await expect(page.getByRole('button', { name: 'Move DND-3', exact: true })).toBeAttached();
   const more = (await review.getByText('+5 more').boundingBox())!;
 
   await drag(page, card(page, 'Into the long column'), more.x + more.width / 2, more.y + more.height / 2);
@@ -98,7 +112,7 @@ test('stage-gate: a drop on Gate 1 asks for the business case; Cancel leaves the
   await expect(prompt.getByRole('textbox')).toHaveCount(1);
   await prompt.getByRole('button', { name: 'Cancel' }).click();
   await expect(prompt).toBeHidden();
-  await expect(column(page, 'Scoping').locator('button.vec-card', { hasText: 'Enter the Baltic market' })).toBeVisible();
+  await expect(card(column(page, 'Scoping'), 'Enter the Baltic market')).toBeVisible();
   expect(await (await item(page, 'DGATE-1')).json()).toMatchObject({ column: 'scoping', version: 1 });
 
   await drag(page, card(page, 'Enter the Baltic market'), empty.x + empty.width / 2, empty.y + empty.height / 2);
@@ -106,7 +120,7 @@ test('stage-gate: a drop on Gate 1 asks for the business case; Cancel leaves the
   await prompt.getByLabel(/^Business case/).fill('A market worth entering');
   await prompt.getByRole('button', { name: 'Move to Gate 1: go to development' }).click();
   await expect(prompt).toBeHidden();
-  await expect(gate.locator('button.vec-card', { hasText: 'Enter the Baltic market' })).toBeVisible();
+  await expect(card(gate, 'Enter the Baltic market')).toBeVisible();
   expect(await (await item(page, 'DGATE-1')).json()).toMatchObject({
     column: 'gate-1',
     version: 2,
@@ -123,7 +137,7 @@ test('scrum: a card is renamed in place', async ({ page }) => {
   await title.press('Enter');
 
   await expect(title).toBeHidden();
-  await expect(column(page, 'In Progress').locator('button.vec-card', { hasText: 'Renamed in place' })).toBeVisible();
+  await expect(card(column(page, 'In Progress'), 'Renamed in place')).toBeVisible();
   await expect(page.getByRole('button', { name: 'Rename DND-6', exact: true })).toBeFocused();
   expect(await (await item(page, 'DND-6')).json()).toMatchObject({ title: 'Renamed in place', version: 2 });
 });

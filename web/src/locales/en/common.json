@@ -65,6 +65,7 @@
   "board.deleteBody": "“{{title}}” will be deleted for everyone in this workspace. This cannot be undone.",
   "board.deleteConfirm": "Delete",
   "board.deleteStale": "Someone else changed this item since the board was loaded. The board now shows their changes; check them before deleting it.",
+  "board.rankKept": "{{key}} moved to {{column}}, but not to the place it was dropped: there was no room to order it there, so it keeps its earlier place in the column's order.",
 
   "card.pointsLabel_one": "{{points}} story point",
   "card.pointsLabel_other": "{{points}} story points",

@@ -64,13 +64,18 @@ function fakeClient(cfg: Effective, items: WireItem[], over: Partial<WorkspaceAp
   return client as unknown as WorkspaceApiClient & typeof client;
 }
 
-function mount(client: WorkspaceApiClient, board: WireBoard, items: WireItem[], refresh = vi.fn()) {
-  act(() => {
+/** A snapshot of the workspace reaching the store, as a refresh brings one. */
+function ingest(board: WireBoard, items: WireItem[]) {
+  act(() =>
     workspaceStore.getState().ingestSnapshot(
       toWorkspaceSnapshot({ workspace: { key: "W", name: "W", template: { key: "t", version: 1 }, readOnly: false }, boards: [board], items }),
-    );
-    workspaceStore.getState().setActiveBoard("W");
-  });
+    ),
+  );
+}
+
+function mount(client: WorkspaceApiClient, board: WireBoard, items: WireItem[], refresh = vi.fn()) {
+  ingest(board, items);
+  act(() => workspaceStore.getState().setActiveBoard("W"));
   render(
     <AppProviders>
       <ItemWritesProvider client={client} refresh={refresh}>
@@ -261,6 +266,113 @@ describe("dragging a card", () => {
   });
 });
 
+describe("a drop no rank fits", () => {
+  it("sends nothing for a reorder within its column, since the server would keep the card's rank", async () => {
+    const items = [item("W-1", "backlog", "1"), item("W-2", "backlog", "10"), item("W-3", "backlog", "2"), item("W-4", "todo", "d")];
+    const client = fakeClient(scrum, items);
+    mount(client, scrumBoard, items);
+    await screen.findAllByRole("button", { name: /^Move W-3/ });
+
+    // Over the top half of W-2: between "1" and "10" there is no rank.
+    await pointerDrag("W-3", 150, 150);
+
+    expect(await screen.findByText(/W-3 dropped in Backlog at position 2/)).toBeInTheDocument();
+    expect(client.getItem).not.toHaveBeenCalled();
+    expect(client.moveItem).not.toHaveBeenCalled();
+    expect(cardsIn("Backlog")).toEqual(["W-1", "W-2", "W-3"]);
+  });
+
+  it("moves the card to the other column without a rank, puts it where its own rank sorts, and says so", async () => {
+    let answer: (value: WireItem) => void = () => {};
+    const items = [item("W-1", "backlog", "a"), item("W-2", "backlog", "b"), item("W-3", "todo", "1"), item("W-4", "todo", "10")];
+    const client = fakeClient(scrum, items, { moveItem: vi.fn(() => new Promise<WireItem>((resolve) => (answer = resolve))) });
+    mount(client, scrumBoard, items);
+    await screen.findAllByRole("button", { name: /^Move W-1/ });
+
+    await pointerDrag("W-1", 450, 150);
+
+    await waitFor(() => expect(client.moveItem).toHaveBeenCalledWith("W-1", 1, { column: "todo" }));
+    expect(cardsIn("To Do")).toEqual(["W-3", "W-4", "W-1"]);
+    await act(async () => answer(item("W-1", "todo", "a", { version: 2 })));
+    expect(await screen.findByText(/W-1 moved to To Do, but not to the place it was dropped/)).toHaveAttribute("role", "status");
+    expect(cardsIn("To Do")).toEqual(["W-3", "W-4", "W-1"]);
+  });
+});
+
+describe("a move while the server answers", () => {
+  it("places the card at once, before the item has been read", async () => {
+    let read: (value: WireItem) => void = () => {};
+    const client = fakeClient(scrum, scrumItems, { getItem: vi.fn(() => new Promise<WireItem>((resolve) => (read = resolve))) });
+    mount(client, scrumBoard, scrumItems);
+    await screen.findAllByRole("button", { name: /^Move W-1/ });
+
+    await pointerDrag("W-1", 450, 150);
+
+    expect(cardsIn("To Do")).toEqual(["W-3", "W-1", "W-4"]);
+    expect(client.moveItem).not.toHaveBeenCalled();
+    await act(async () => read(scrumItems[0]));
+    await waitFor(() => expect(client.moveItem).toHaveBeenCalledWith("W-1", 1, { column: "todo", rank: "ci" }));
+  });
+
+  it("makes a second drag of the card wait for the first, and sends it against the version the first left", async () => {
+    const answers: ((value: WireItem) => void)[] = [];
+    const client = fakeClient(scrum, scrumItems, { moveItem: vi.fn(() => new Promise<WireItem>((resolve) => answers.push(resolve))) });
+    mount(client, scrumBoard, scrumItems);
+    await screen.findAllByRole("button", { name: /^Move W-1/ });
+
+    await pointerDrag("W-1", 450, 150);
+    await waitFor(() => expect(client.moveItem).toHaveBeenCalledTimes(1));
+    // Back over the top half of W-2, now the first card of Backlog.
+    await pointerDrag("W-1", 150, 80);
+    expect(client.moveItem).toHaveBeenCalledTimes(1);
+
+    await act(async () => answers[0](item("W-1", "todo", "ci", { version: 2 })));
+
+    await waitFor(() => expect(client.moveItem).toHaveBeenLastCalledWith("W-1", 2, { column: "backlog", rank: "6" }));
+    await act(async () => answers[1](item("W-1", "backlog", "6", { version: 3 })));
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it("keeps a snapshot that arrived meanwhile when the move is refused, rather than the card from before the drag", async () => {
+    let refuse: (reason: unknown) => void = () => {};
+    const client = fakeClient(scrum, scrumItems, { moveItem: vi.fn(() => new Promise<WireItem>((_, reject) => (refuse = reject))) });
+    mount(client, scrumBoard, scrumItems);
+    await screen.findAllByRole("button", { name: /^Move W-1/ });
+
+    await pointerDrag("W-1", 450, 150);
+    await waitFor(() => expect(client.moveItem).toHaveBeenCalled());
+    ingest(scrumBoard, [item("W-1", "backlog", "a", { title: "Theirs", version: 3 }), ...scrumItems.slice(1)]);
+    await act(async () => refuse(problem(422, [], "not now")));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("not now");
+    expect(workspaceStore.getState().issuesById["W-1"]).toMatchObject({ title: "Theirs", version: 3, columnId: "backlog" });
+  });
+
+  it("puts the card where the answer's rank sorts when a snapshot replaced the placement before the answer", async () => {
+    let answer: (value: WireItem) => void = () => {};
+    const items = [
+      item("W-2", "backlog", "0"),
+      item("W-5", "backlog", "1"),
+      item("W-6", "backlog", "2"),
+      item("W-1", "backlog", "a"),
+      item("W-3", "todo", "c"),
+      item("W-4", "todo", "d"),
+      item("W-7", "todo", "e"),
+    ];
+    const client = fakeClient(scrum, items, { moveItem: vi.fn(() => new Promise<WireItem>((resolve) => (answer = resolve))) });
+    mount(client, scrumBoard, items);
+    await screen.findAllByRole("button", { name: /^Move W-1/ });
+
+    await pointerDrag("W-1", 450, 150);
+    await waitFor(() => expect(client.moveItem).toHaveBeenCalledWith("W-1", 1, { column: "todo", rank: "ci" }));
+    // A snapshot taken before the move: W-1 is back in Backlog, fourth.
+    ingest(scrumBoard, items);
+    await act(async () => answer(item("W-1", "todo", "ci", { version: 2 })));
+
+    expect(cardsIn("To Do")).toEqual(["W-3", "W-1", "W-4", "W-7"]);
+  });
+});
+
 describe("dropping on a state that needs fields", () => {
   const gateItems = [
     item("W-1", "scoping", "a", { fields: { type: "project" } }),
@@ -427,6 +539,28 @@ describe("deleting a card", () => {
       "Someone else changed this item since the board was loaded",
     );
     expect(cardsIn("Backlog")).toEqual(["W-1", "W-2"]);
+  });
+
+  it("retries a delete refused with a 412 against the version someone else saved", async () => {
+    const deleteItem = vi
+      .fn<(key: string, version: number) => Promise<void>>()
+      .mockRejectedValueOnce(problem(412))
+      .mockResolvedValueOnce(undefined);
+    const client = fakeClient(scrum, scrumItems, {
+      deleteItem,
+      getItem: vi.fn(async () => item("W-1", "backlog", "a", { title: "Their title", version: 2 })),
+    });
+    mount(client, scrumBoard, scrumItems);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Delete W-1" }));
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+    await within(screen.getByRole("alertdialog")).findByRole("alert");
+    expect(screen.getByRole("alertdialog")).toHaveAccessibleDescription(/“Their title” will be deleted/);
+    fireEvent.click(within(screen.getByRole("alertdialog")).getByRole("button", { name: "Delete" }));
+
+    await waitFor(() => expect(deleteItem).toHaveBeenLastCalledWith("W-1", 2));
+    await waitFor(() => expect(screen.queryByRole("alertdialog")).not.toBeInTheDocument());
+    expect(cardsIn("Backlog")).toEqual(["W-2"]);
   });
 });
 

@@ -240,7 +240,8 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
     const neighbours = at ? columns[at.column] : [];
     const next = at ? (neighbours[at.index + 1] ?? neighbours[at.index - 1] ?? null) : null;
     setDeleteBusy(true);
-    const outcome = await edits.remove(deleting);
+    // The item as the board holds it now: after a 412 that is the version someone else saved.
+    const outcome = await edits.remove(at?.issue ?? deleting);
     setDeleteBusy(false);
     if (!outcome.ok) return setDeleteError(outcome.message);
     setDeleting(null);
@@ -271,6 +272,11 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
       {edits.error && (
         <p className="vec-form__error vec-board__error" role="alert">
           {edits.error}
+        </p>
+      )}
+      {edits.notice && (
+        <p className="vec-muted-note vec-board__notice" role="status">
+          {edits.notice}
         </p>
       )}
       <DndContext

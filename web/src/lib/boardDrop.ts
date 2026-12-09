@@ -72,3 +72,16 @@ export function orderBetween(before: Issue | null, after: Issue | null): number 
   if (after) return after.order - 1;
   return 0;
 }
+
+/**
+ * The `order` that puts a card with `rank` where a snapshot will: among the
+ * column's other cards, sorted by `order`, after every card whose rank sorts
+ * before it, ties broken by key as the adapter breaks them. Null when a card
+ * carries no rank, so there is nothing to sort by.
+ */
+export function orderForRank(others: readonly Issue[], rank: string, key: string): number | null {
+  if (others.some((issue) => issue.rank === undefined)) return null;
+  const at = others.findIndex((issue) => issue.rank! > rank || (issue.rank === rank && issue.key > key));
+  const index = at < 0 ? others.length : at;
+  return orderBetween(others[index - 1] ?? null, others[index] ?? null);
+}

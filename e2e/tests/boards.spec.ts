@@ -30,7 +30,7 @@ test('boards journey: after a reload the Boards tab shows the stored columns and
   // In Progress holds its two items in rank order.
   const doing = column(page, 'In Progress');
   await expect(doing.locator('.vec-count')).toHaveText('2');
-  await expect(doing.locator('button.vec-card')).toHaveText([/Follow the cursor/, /Render the board from the server/]);
+  await expect(doing.getByRole('button', { name: /^\S+ E2E-\d+ / })).toHaveText([/Follow the cursor/, /Render the board from the server/]);
   await expect(column(page, 'Done').locator('.vec-count')).toHaveText('2'); // the detail journey's stories
 
   // To Do holds more items than one page. Its first card by rank is its oldest item,

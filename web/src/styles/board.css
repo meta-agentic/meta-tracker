@@ -245,7 +245,8 @@
   outline-offset: -2px;
 }
 
-.vec-board__error {
+.vec-board__error,
+.vec-board__notice {
   margin: 0 20px;
 }
 

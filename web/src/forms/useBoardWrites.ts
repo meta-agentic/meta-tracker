@@ -1,7 +1,7 @@
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ApiError, type WireItem } from "../api";
-import { orderBetween } from "../lib/boardDrop";
+import { orderBetween, orderForRank } from "../lib/boardDrop";
 import { rankBetween } from "../lib/rank";
 import { workspaceStore } from "../store/workspaceStore";
 import type { ID, Issue } from "../store/types";
@@ -44,6 +44,8 @@ export interface BoardWrites {
   remove: (issue: Issue) => Promise<WriteOutcome>;
   /** A refused drop, said on the board until the next one. */
   error: string | null;
+  /** A drop the server took, but not quite as dropped, said on the board until the next one. */
+  notice: string | null;
   pending: PendingMove | null;
   /** Closes the prompt; the card stays where it was. */
   cancelPending: () => void;
@@ -58,16 +60,30 @@ function typeOf(cfg: Effective, item: WireItem): string {
   return typeof item.fields.type === "string" ? item.fields.type : (defaultType(cfg) ?? "");
 }
 
-/** The server's answer for an item, put on its card until the next snapshot. */
+/** The column's other cards, in the order the board shows them. */
+function columnCards(issue: Issue, column: ID): Issue[] {
+  return Object.values(workspaceStore.getState().issuesById)
+    .filter((other) => other.boardId === issue.boardId && other.columnId === column && other.id !== issue.id)
+    .sort((a, b) => a.order - b.order);
+}
+
+/**
+ * The server's answer for an item, put on its card until the next snapshot. A
+ * card the answer moves is put where its rank sorts in its column, so it sits
+ * right even when a snapshot replaced the board's own placement meanwhile.
+ */
 function settle(issue: Issue, written: WireItem) {
   const store = workspaceStore.getState();
   const current = store.issuesById[issue.id] ?? issue;
+  const moved = written.column !== current.columnId || written.rank !== current.rank;
+  const order = moved ? (orderForRank(columnCards(current, written.column), written.rank, current.key) ?? current.order) : current.order;
   store.upsertIssue({
     ...current,
     title: written.title,
     columnId: written.column,
     rank: written.rank,
     version: written.version,
+    order,
   });
 }
 
@@ -78,18 +94,69 @@ function rankFor(before: Issue | null, after: Issue | null): string | undefined 
 }
 
 /**
+ * Where the card goes in `to` until the server answers. With a rank, between
+ * the cards it was dropped between. Without one the server keeps the card's own
+ * rank, so it goes where that rank sorts, which the board says.
+ */
+function placement(issue: Issue, to: ID, before: Issue | null, after: Issue | null, rank: string | undefined): number {
+  if (rank !== undefined || issue.rank === undefined) return orderBetween(before, after);
+  return orderForRank(columnCards(issue, to), issue.rank, issue.key) ?? orderBetween(before, after);
+}
+
+/** A card placed by a drag, and the card as it was before. */
+interface Placed {
+  previous: Issue | undefined;
+  placed: Issue | undefined;
+}
+
+function place(id: ID, to: ID, order: number): Placed {
+  const store = workspaceStore.getState();
+  const previous = store.issuesById[id];
+  store.moveIssue(id, to, order);
+  return { previous, placed: workspaceStore.getState().issuesById[id] };
+}
+
+/**
+ * Takes a placed card back. When the store no longer holds the placement, a
+ * snapshot or an answer replaced it meanwhile: that is newer than what the drag
+ * replaced, so it stays.
+ */
+function takeBack({ previous, placed }: Placed) {
+  const store = workspaceStore.getState();
+  if (previous && placed && store.issuesById[placed.id] === placed) store.upsertIssue(previous);
+}
+
+/**
  * The board's writes, through the item write API: a drag, a rename and a delete, each
  * made against the version the board showed, so a change someone else made in
  * between is refused with a 412 rather than overwritten.
  *
- * A drag places the card at once and takes it back if the server refuses. A
- * drop on a state that needs fields the item lacks does not place it: it opens
- * the move prompt, and only the move the prompt sends places it.
+ * A drag places the card at once and takes it back if the server refuses, or
+ * if the state it was dropped on needs fields the item lacks: then the move
+ * prompt opens, and only the move the prompt sends places it. The moves of one
+ * card are made one after another, each against the version the one before it
+ * left, so a second drag never reads the first as someone else's change.
  */
 export function useBoardWrites(writes: ItemWrites, cfg: Effective, columnName: (id: ID) => string): BoardWrites {
   const { t, i18n } = useTranslation();
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [pending, setPending] = useState<PendingMove | null>(null);
+  // The last move queued for each card: the next one waits for it.
+  const queues = useRef(new Map<ID, Promise<void>>());
+
+  const serial = useCallback(<T,>(id: ID, task: () => Promise<T>): Promise<T> => {
+    const run = (queues.current.get(id) ?? Promise.resolve()).then(task);
+    const done = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    queues.current.set(id, done);
+    void done.then(() => {
+      if (queues.current.get(id) === done) queues.current.delete(id);
+    });
+    return run;
+  }, []);
 
   /** One sentence for a refusal: the rule broken, in the reader's language when the client knows it. */
   const sentence = useCallback(
@@ -109,73 +176,80 @@ export function useBoardWrites(writes: ItemWrites, cfg: Effective, columnName: (
     [cfg, i18n, t],
   );
 
-  const send = useCallback(
-    async (issue: Issue, version: number, to: ID, rank: string | undefined, order: number, fields?: Fields) => {
-      const store = workspaceStore.getState();
-      const previous = store.issuesById[issue.id] ?? issue;
-      store.moveIssue(issue.id, to, order);
-      try {
-        const written = await writes.client.moveItem(issue.key, version, {
-          column: to,
-          ...(rank ? { rank } : {}),
-          ...(fields ? { fields } : {}),
-        });
-        settle(issue, written);
-        writes.refresh();
-      } catch (refused) {
-        workspaceStore.getState().upsertIssue(previous);
-        if (is412(refused)) writes.refresh();
-        throw refused;
-      }
+  const write = useCallback(
+    async (issue: Issue, version: number, to: ID, rank: string | undefined, fields?: Fields) => {
+      const written = await writes.client.moveItem(issue.key, version, {
+        column: to,
+        ...(rank ? { rank } : {}),
+        ...(fields ? { fields } : {}),
+      });
+      settle(issue, written);
+      writes.refresh();
+      // No rank fitted between the cards it was dropped between: it keeps its own.
+      if (rank === undefined) setNotice(t("board.rankKept", { key: issue.key, column: columnName(to) }));
     },
-    [writes],
+    [columnName, t, writes],
   );
 
   const move = useCallback(
-    async (issue: Issue, to: ID, before: Issue | null, after: Issue | null) => {
-      setError(null);
-      const rank = rankFor(before, after);
-      const order = orderBetween(before, after);
-      let item: WireItem | null = null;
-      try {
-        item = await writes.client.getItem(issue.key);
-        const version = issue.version ?? item.version;
-        const needed = enterForm(cfg, typeOf(cfg, item), item.fields as Fields, to);
-        if (needed) {
-          setPending({ issue, item, version, to, rank, order, definition: needed });
-          return;
-        }
-        await send(issue, version, to, rank, order);
-      } catch (refused) {
-        const entering = refusal(refused, t).violations.filter((v) => v.code === "requiredToEnter");
-        if (item && entering.length > 0) {
+    (dropped: Issue, to: ID, before: Issue | null, after: Issue | null) =>
+      serial(dropped.id, async () => {
+        setError(null);
+        setNotice(null);
+        // The card as the moves before this one left it.
+        const issue = workspaceStore.getState().issuesById[dropped.id] ?? dropped;
+        const rank = rankFor(before, after);
+        // Without a rank the server keeps the card's own: within its column that changes nothing, so nothing is sent.
+        if (rank === undefined && issue.columnId === to) return;
+        const order = placement(issue, to, before, after, rank);
+        const placed = place(issue.id, to, order);
+        let item: WireItem | null = null;
+        try {
+          item = await writes.client.getItem(issue.key);
           const version = issue.version ?? item.version;
-          setPending({ issue, item, version, to, rank, order, definition: promptFor(cfg, entering.map((v) => v.field)) });
-          return;
+          const needed = enterForm(cfg, typeOf(cfg, item), item.fields as Fields, to);
+          if (needed) {
+            takeBack(placed);
+            setPending({ issue, item, version, to, rank, order, definition: needed });
+            return;
+          }
+          await write(issue, version, to, rank);
+        } catch (refused) {
+          takeBack(placed);
+          if (is412(refused)) writes.refresh();
+          const entering = refusal(refused, t).violations.filter((v) => v.code === "requiredToEnter");
+          if (item && entering.length > 0) {
+            const version = issue.version ?? item.version;
+            setPending({ issue, item, version, to, rank, order, definition: promptFor(cfg, entering.map((v) => v.field)) });
+            return;
+          }
+          setError(sentence(refused, issue.key, columnName(to)));
         }
-        setError(sentence(refused, issue.key, columnName(to)));
-      }
-    },
-    [cfg, columnName, send, sentence, t, writes],
+      }),
+    [cfg, columnName, sentence, serial, t, write, writes],
   );
 
   const movePrompted = useCallback(
-    async (move: PendingMove, fields: Fields): Promise<PromptRefusal | null> => {
-      try {
-        await send(move.issue, move.version, move.to, move.rank, move.order, fields);
-        setPending(null);
-        return null;
-      } catch (refused) {
-        if (is412(refused)) {
-          // Their change may have given the item what the prompt asks for: the board says so, and the prompt closes.
+    (move: PendingMove, fields: Fields): Promise<PromptRefusal | null> =>
+      serial(move.issue.id, async () => {
+        const placed = place(move.issue.id, move.to, move.order);
+        try {
+          await write(move.issue, move.version, move.to, move.rank, fields);
           setPending(null);
-          setError(sentence(refused, move.issue.key, columnName(move.to)));
           return null;
+        } catch (refused) {
+          takeBack(placed);
+          if (is412(refused)) {
+            writes.refresh();
+            // Their change may have given the item what the prompt asks for: the board says so, and the prompt closes.
+            setPending(null);
+            setError(sentence(refused, move.issue.key, columnName(move.to)));
+            return null;
+          }
+          return refusal(refused, t);
         }
-        return refusal(refused, t);
-      }
-    },
-    [columnName, send, sentence, t],
+      }),
+    [columnName, sentence, serial, t, write, writes],
   );
 
   const rename = useCallback(
@@ -227,5 +301,5 @@ export function useBoardWrites(writes: ItemWrites, cfg: Effective, columnName: (
 
   const cancelPending = useCallback(() => setPending(null), []);
 
-  return { move, movePrompted, rename, remove, error, pending, cancelPending };
+  return { move, movePrompted, rename, remove, error, notice, pending, cancelPending };
 }
