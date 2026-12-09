@@ -31,13 +31,20 @@ async function item(page: Page, key: string) {
   return page.request.get(`${vectis}/api/v1/workspaces/${workspace}/items/${key}`);
 }
 
-/** Drags `from` by its middle, as a mouse does, and lets go at (x, y). */
-async function drag(page: Page, from: Locator, x: number, y: number) {
+/**
+ * Drags `from` by its middle, as a mouse does, and lets go at (x, y); `held` runs while the card
+ * is held there. The card that follows the pointer must start exactly over the card picked up.
+ */
+async function drag(page: Page, from: Locator, x: number, y: number, held?: () => Promise<void>) {
   const box = (await from.boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   await page.mouse.down();
   await page.mouse.move(box.x + box.width / 2 + 12, box.y + box.height / 2, { steps: 4 });
+  const lifted = (await page.locator('.vec-card-overlay').boundingBox())!;
+  expect(Math.abs(lifted.x - (box.x + 12))).toBeLessThanOrEqual(1);
+  expect(Math.abs(lifted.y - box.y)).toBeLessThanOrEqual(1);
   await page.mouse.move(x, y, { steps: 20 });
+  await held?.();
   await page.mouse.up();
   // The drag is over once the card that followed the pointer has settled and gone. The sensor
   // swallows clicks for 50 ms after a drop; that settling takes longer, so a click after it counts.
@@ -50,9 +57,14 @@ test('scrum: a card dragged between two cards of another column lands there, and
   await expect(page.getByRole('button', { name: 'Move DND-1', exact: true })).toBeAttached();
   const target = (await second.boundingBox())!;
 
-  await drag(page, card(page, 'Drag me to To Do'), target.x + target.width / 2, target.y + target.height * 0.25);
-
   const order = ['First to do', 'Drag me to To Do', 'Second to do'];
+  await drag(page, card(page, 'Drag me to To Do'), target.x + target.width / 2, target.y + target.height * 0.25, async () => {
+    // While held, its faded place is in To Do, between the cards it will land between.
+    await expect(cards(column(page, 'To Do'))).toHaveText(order.map((t) => new RegExp(t)));
+    await expect(column(page, 'To Do').locator('[data-dragging]')).toHaveCount(1);
+    await expect(card(column(page, 'Backlog'), 'Drag me to To Do')).toHaveCount(0);
+  });
+
   await expect(cards(column(page, 'To Do'))).toHaveText(order.map((t) => new RegExp(t)));
   await expect.poll(async () => (await (await item(page, 'DND-1')).json()).version).toBe(2);
   expect(await (await item(page, 'DND-1')).json()).toMatchObject({ column: 'todo', rank: 'ai' });

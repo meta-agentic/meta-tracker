@@ -1,5 +1,5 @@
 import type { Issue } from "../store/types";
-import { dropTarget, orderBetween, orderForRank, type DropOver } from "./boardDrop";
+import { dropTarget, moveInto, orderBetween, orderForRank, positionOf, samePlace, type DropOver } from "./boardDrop";
 
 function card(id: string, order: number, rank?: string): Issue {
   return {
@@ -77,5 +77,52 @@ describe("orderForRank", () => {
 
   it("is null when a card carries no rank", () => {
     expect(orderForRank([card("K-1", 0, "1"), card("K-2", 1)], "a", "K-9")).toBeNull();
+  });
+});
+
+describe("positionOf", () => {
+  it.each([
+    ["the first card of a column", "A", ["todo", null, "B", 0]],
+    ["a card between two", "B", ["todo", "A", "C", 1]],
+    ["the last card of a column", "E", ["doing", "D", null, 1]],
+    ["a card no column holds", "Z", null],
+  ] as const)("%s", (_, id, expected) => {
+    const at = positionOf(columns, id);
+    expect(at && [at.column, at.before?.id ?? null, at.after?.id ?? null, at.index]).toEqual(expected);
+  });
+});
+
+describe("samePlace", () => {
+  it.each([
+    ["the same column and neighbours", { column: "todo", before: "A", after: "C" }, true],
+    ["another column", { column: "doing", before: "A", after: "C" }, false],
+    ["another card before it", { column: "todo", before: null, after: "C" }, false],
+    ["another card after it", { column: "todo", before: "A", after: null }, false],
+  ] as const)("%s", (_, other, expected) => {
+    const b = positionOf(columns, "B")!;
+    const target = { column: other.column, before: other.before ? card(other.before, 0) : null, after: other.after ? card(other.after, 0) : null, index: 9 };
+    expect(samePlace(b, target)).toBe(expected);
+  });
+});
+
+describe("moveInto", () => {
+  const ids = (next: Record<string, Issue[]>) => Object.fromEntries(Object.entries(next).map(([k, v]) => [k, v.map((i) => i.id)]));
+
+  it.each([
+    ["into another column, at its top", "A", "doing", 0, { todo: ["B", "C"], doing: ["A", "D", "E"], done: [] }],
+    ["into another column, between two cards", "A", "doing", 1, { todo: ["B", "C"], doing: ["D", "A", "E"], done: [] }],
+    ["into another column, past its end", "A", "doing", 9, { todo: ["B", "C"], doing: ["D", "E", "A"], done: [] }],
+    ["into an empty column", "D", "done", 0, { todo: ["A", "B", "C"], doing: ["E"], done: ["D"] }],
+    ["within its own column", "A", "todo", 2, { todo: ["B", "C", "A"], doing: ["D", "E"], done: [] }],
+    ["into a column that is not on the board", "A", "archive", 0, { todo: ["A", "B", "C"], doing: ["D", "E"], done: [] }],
+    ["a card no column holds", "Z", "doing", 0, { todo: ["A", "B", "C"], doing: ["D", "E"], done: [] }],
+  ] as const)("%s", (_, id, to, index, expected) => {
+    expect(ids(moveInto(columns, id, to, index))).toEqual(expected);
+  });
+
+  it("leaves the columns it does not change as they were", () => {
+    const next = moveInto(columns, "A", "doing", 0);
+    expect(next.done).toBe(columns.done);
+    expect(columns.todo.map((i) => i.id)).toEqual(["A", "B", "C"]);
   });
 });

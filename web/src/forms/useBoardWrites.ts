@@ -145,8 +145,10 @@ export function useBoardWrites(writes: ItemWrites, cfg: Effective, columnName: (
   // The last move queued for each card: the next one waits for it.
   const queues = useRef(new Map<ID, Promise<void>>());
 
+  // A card with no move in flight starts at once, so a drop is placed in the same render that ends the drag.
   const serial = useCallback(<T,>(id: ID, task: () => Promise<T>): Promise<T> => {
-    const run = (queues.current.get(id) ?? Promise.resolve()).then(task);
+    const queued = queues.current.get(id);
+    const run = queued ? queued.then(task) : task();
     const done = run.then(
       () => undefined,
       () => undefined,

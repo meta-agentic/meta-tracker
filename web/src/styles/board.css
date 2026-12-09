@@ -237,7 +237,6 @@
 
 .vec-card-overlay .vec-card {
   box-shadow: var(--vec-shadow-lg);
-  transform: rotate(1deg);
 }
 
 .vec-column[data-dropping] {

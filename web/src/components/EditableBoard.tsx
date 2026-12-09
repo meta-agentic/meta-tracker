@@ -7,6 +7,7 @@ import {
   DndContext,
   DragOverlay,
   KeyboardSensor,
+  MeasuringStrategy,
   PointerSensor,
   pointerWithin,
   useDroppable,
@@ -16,6 +17,7 @@ import {
   type Announcements,
   type CollisionDetection,
   type DragEndEvent,
+  type DragOverEvent,
   type DragStartEvent,
   type Over,
 } from "@dnd-kit/core";
@@ -25,7 +27,7 @@ import type { ItemWrites } from "../forms/itemWritesContext";
 import type { Effective, FieldViolation } from "../forms/rules";
 import { useBoardWrites, type BoardWrites, type PendingMove } from "../forms/useBoardWrites";
 import { promptWrite } from "../forms/writes";
-import { dropTarget, type DropTarget } from "../lib/boardDrop";
+import { dropTarget, moveInto, positionOf, samePlace, type DropTarget } from "../lib/boardDrop";
 import type { Board, Column, Epic, ID, Issue } from "../store/types";
 import { BoardColumn, COLUMN_CARD_LIMIT } from "./BoardColumn";
 import { ConfirmDialog } from "./ConfirmDialog";
@@ -35,15 +37,16 @@ import { IssueCard } from "./IssueCard";
 import { useModal } from "./useModal";
 
 const COLUMN_PREFIX = "column:";
+const MEASURING = { droppable: { strategy: MeasuringStrategy.Always } };
 
 /** A column as a drop target, so an empty column, and the space under its cards, take a card. */
-function DroppableColumn(props: { column: Column; issues: Issue[]; children: (shown: Issue[]) => ReactNode }) {
+function DroppableColumn(props: { column: Column; issues: Issue[]; keep: ID | null; children: (shown: Issue[]) => ReactNode }) {
   const { setNodeRef, isOver } = useDroppable({
     id: `${COLUMN_PREFIX}${props.column.id}`,
     data: { kind: "column", column: props.column.id },
   });
   return (
-    <BoardColumn column={props.column} issues={props.issues} columnRef={setNodeRef} dropping={isOver}>
+    <BoardColumn column={props.column} issues={props.issues} columnRef={setNodeRef} dropping={isOver} keep={props.keep}>
       {props.children}
     </BoardColumn>
   );
@@ -178,18 +181,60 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
     [columns],
   );
 
-  const resolve = useCallback(
-    (active: Active, over: Over | null): DropTarget | null => {
-      if (!over) return null;
+  // While a card is dragged over another column it is shown there, in this
+  // copy of the columns, so its place and the gap it opens follow the pointer
+  // as a real card would. The ref is what the drag's handlers read; the state
+  // is what renders. The store changes only when the card is dropped.
+  const [preview, setPreview] = useState<Record<ID, Issue[]> | null>(null);
+  const previewRef = useRef<Record<ID, Issue[]> | null>(null);
+  const justMoved = useRef(false);
+  // Right after the card has been put into another column the board has not been measured again:
+  // until the next frame it is over its own new place, or the stale layout would send it back.
+  const detect = useCallback<CollisionDetection>((args) => (justMoved.current ? [{ id: args.active.id }] : collision(args)), []);
+  // The place the last drag event put the card, for its announcement: null when that is where it started.
+  const lastTarget = useRef<DropTarget | null>(null);
+
+  useEffect(() => {
+    if (!justMoved.current) return;
+    const frame = requestAnimationFrame(() => (justMoved.current = false));
+    return () => cancelAnimationFrame(frame);
+  }, [preview]);
+
+  function showPreview(next: Record<ID, Issue[]> | null) {
+    previewRef.current = next;
+    setPreview(next);
+  }
+
+  /** One step of a drag, against the columns as they show now: where `over` puts the card. */
+  const step = useCallback(
+    (shown: Record<ID, Issue[]>, active: Active, over: Over): DropTarget | null => {
       const id = String(active.id);
+      if (String(over.id) === id) return null;
       if (over.data.current?.kind === "column") {
-        return dropTarget(columns, COLUMN_CARD_LIMIT, id, { kind: "column", id: over.data.current.column as ID });
+        return dropTarget(shown, COLUMN_CARD_LIMIT, id, { kind: "column", id: over.data.current.column as ID });
       }
       const moved = active.rect.current.translated;
       const below = moved ? moved.top + moved.height / 2 > over.rect.top + over.rect.height / 2 : false;
-      return dropTarget(columns, COLUMN_CARD_LIMIT, id, { kind: "card", id: String(over.id), below });
+      return dropTarget(shown, COLUMN_CARD_LIMIT, id, { kind: "card", id: String(over.id), below });
     },
-    [columns],
+    [],
+  );
+
+  /**
+   * Where the card lands if dropped now: where `over` puts it, or, when that
+   * changes nothing, where it is shown. Null when that is where it started,
+   * or it is over nothing.
+   */
+  const landing = useCallback(
+    (active: Active, over: Over | null): DropTarget | null => {
+      if (!over) return null;
+      const id = String(active.id);
+      const shown = previewRef.current ?? columns;
+      const target = step(shown, active, over) ?? positionOf(shown, id);
+      const home = positionOf(columns, id);
+      return target && home && !samePlace(target, home) ? target : null;
+    },
+    [columns, step],
   );
 
   // Whether the card has been over somewhere else since it was picked up: only
@@ -198,6 +243,7 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
   const announcements = useMemo<Announcements>(() => {
     const keyOf = (active: Active) => located(String(active.id))?.issue.key ?? String(active.id);
     const home = (active: Active) => located(String(active.id));
+    // The drag's own handlers run first and leave where the card lands in `lastTarget`.
     return {
       onDragStart: ({ active }) => {
         wandered.current = false;
@@ -206,7 +252,7 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
       },
       onDragOver: ({ active, over }) => {
         if (!over) return t("board.drag.outside", { key: keyOf(active) });
-        const target = resolve(active, over);
+        const target = lastTarget.current;
         if (!target) {
           if (!wandered.current) return undefined;
           return t("board.drag.overHome", { key: keyOf(active), column: columnName(home(active)?.column ?? "") });
@@ -214,24 +260,51 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
         wandered.current = true;
         return t("board.drag.over", { key: keyOf(active), column: columnName(target.column), position: target.index + 1 });
       },
-      onDragEnd: ({ active, over }) => {
-        const target = resolve(active, over);
+      onDragEnd: ({ active }) => {
+        const target = lastTarget.current;
         if (!target) return t("board.drag.dropNone", { key: keyOf(active) });
         return t("board.drag.drop", { key: keyOf(active), column: columnName(target.column), position: target.index + 1 });
       },
       onDragCancel: ({ active }) => t("board.drag.cancel", { key: keyOf(active), column: columnName(home(active)?.column ?? "") }),
     };
-  }, [columnName, located, resolve, t]);
+  }, [columnName, located, t]);
 
   function onDragStart({ active }: DragStartEvent) {
+    lastTarget.current = null;
+    justMoved.current = false;
+    showPreview(null);
     setActiveId(String(active.id));
   }
 
+  function onDragOver({ active, over }: DragOverEvent) {
+    lastTarget.current = landing(active, over);
+    if (!over) return;
+    const id = String(active.id);
+    const shown = previewRef.current ?? columns;
+    const next = step(shown, active, over);
+    // Within its column the sortable list makes room for it; into another, the card is shown there.
+    if (next && next.column !== positionOf(shown, id)?.column) {
+      justMoved.current = true;
+      showPreview(moveInto(shown, id, next.column, next.index));
+    }
+  }
+
   function onDragEnd({ active, over }: DragEndEvent) {
-    setActiveId(null);
-    const target = resolve(active, over);
+    const target = landing(active, over);
+    lastTarget.current = target;
     const issue = located(String(active.id))?.issue;
+    // The store takes the card in this same render, so the drop lands where the card stays.
     if (target && issue) void edits.move(issue, target.column, target.before, target.after);
+    justMoved.current = false;
+    showPreview(null);
+    setActiveId(null);
+  }
+
+  function onDragCancel() {
+    lastTarget.current = null;
+    justMoved.current = false;
+    showPreview(null);
+    setActiveId(null);
   }
 
   async function confirmDelete() {
@@ -251,6 +324,9 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
   }
 
   const active = activeId ? located(activeId)?.issue : undefined;
+  // The dragged card, while it is shown in a column that is not its own: there it is an extra card.
+  const visitor = activeId && preview ? activeId : null;
+  const home = activeId ? (located(activeId)?.column ?? null) : null;
   const pending = edits.pending;
 
   // When the move prompt closes, moved or not, the keyboard goes back to the card it was about.
@@ -281,15 +357,19 @@ export function EditableBoard({ board, columns, epicsById, writes, cfg, onOpenIs
       )}
       <DndContext
         sensors={sensors}
-        collisionDetection={collision}
+        collisionDetection={detect}
+        // A card shown in another column mid-drag moves the cards around it: they are measured as
+        // they move, so the pointer is over where they are now, not where they were picked up.
+        measuring={MEASURING}
         accessibility={{ announcements, screenReaderInstructions: { draggable: t("board.drag.instructions") } }}
         onDragStart={onDragStart}
+        onDragOver={onDragOver}
         onDragEnd={onDragEnd}
-        onDragCancel={() => setActiveId(null)}
+        onDragCancel={onDragCancel}
       >
         <div className="vec-board">
           {board.columns.map((column) => (
-            <DroppableColumn key={column.id} column={column} issues={columns[column.id] ?? []}>
+            <DroppableColumn key={column.id} column={column} issues={(preview ?? columns)[column.id] ?? []} keep={column.id === home ? null : visitor}>
               {(shown) => (
                 <SortableContext id={column.id} items={shown.map((issue) => issue.id)} strategy={verticalListSortingStrategy}>
                   {shown.map((issue) => (

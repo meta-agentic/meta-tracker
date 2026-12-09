@@ -135,14 +135,23 @@ class TestPointerEvent extends MouseEvent {
   }
 }
 
-/** Drags the card `key` with a primary pointer, from its middle to (x, y). */
-async function pointerDrag(key: string, x: number, y: number) {
+/** Picks the card `key` up with a primary pointer, from its middle, and holds it over (x, y). */
+async function pointerHold(key: string, x: number, y: number) {
   const card = screen.getByRole("button", { name: new RegExp(`^\\S+ ${key} `) });
   const start = card.getBoundingClientRect();
   const from = { clientX: start.left + start.width / 2, clientY: start.top + start.height / 2 };
   fireEvent.pointerDown(card, { ...from, isPrimary: true, button: 0 });
   fireEvent.pointerMove(document, { clientX: from.clientX + 10, clientY: from.clientY });
   fireEvent.pointerMove(document, { clientX: x, clientY: y });
+  // The board is measured again in the frame after the card changes column.
+  await act(async () => {
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+  });
+}
+
+/** Drags the card `key` with a primary pointer, from its middle to (x, y). */
+async function pointerDrag(key: string, x: number, y: number) {
+  await pointerHold(key, x, y);
   await act(async () => {
     fireEvent.pointerUp(document, { clientX: x, clientY: y });
     // The sensor swallows the click a drop would cause for 50 ms after it.
@@ -263,6 +272,82 @@ describe("dragging a card", () => {
 
     expect(await screen.findByText(/Moving W-1 was cancelled; it is back in Backlog/)).toBeInTheDocument();
     expect(client.moveItem).not.toHaveBeenCalled();
+  });
+});
+
+describe("while a card is dragged", () => {
+  /** The card's faded place on the board, which shows where it would land. */
+  function placeholder(name: string, key: string) {
+    return within(column(name)).getByRole("button", { name: new RegExp(`^\\S+ ${key} `) }).closest(".vec-card-shell");
+  }
+
+  it("shows its place in the column it is over, between the cards it would land between, before anything is sent", async () => {
+    const client = fakeClient(scrum, scrumItems);
+    mount(client, scrumBoard, scrumItems);
+    await screen.findAllByRole("button", { name: /^Move W-1/ });
+
+    // Over the top half of W-4, the second card of To Do.
+    await pointerHold("W-1", 450, 150);
+
+    expect(cardsIn("To Do")).toEqual(["W-3", "W-1", "W-4"]);
+    expect(cardsIn("Backlog")).toEqual(["W-2"]);
+    expect(placeholder("To Do", "W-1")).toHaveAttribute("data-dragging");
+    expect(workspaceStore.getState().issuesById["W-1"].columnId).toBe("backlog");
+    expect(client.getItem).not.toHaveBeenCalled();
+
+    act(() => {
+      fireEvent.pointerUp(document, { clientX: 450, clientY: 150 });
+      // The store takes the card in the drop itself, so the render that ends the drag already has it there.
+      expect(workspaceStore.getState().issuesById["W-1"].columnId).toBe("todo");
+    });
+    expect(cardsIn("To Do")).toEqual(["W-3", "W-1", "W-4"]);
+    await waitFor(() => expect(client.moveItem).toHaveBeenCalledWith("W-1", 1, { column: "todo", rank: "ci" }));
+  });
+
+  it("shows its place among the cards a long column shows, the first of the ones it does not", async () => {
+    const many = Array.from({ length: 55 }, (_, i) => item(`W-${100 + i}`, "todo", `c${String(i).padStart(2, "0")}`));
+    const items = [item("W-1", "backlog", "a"), ...many];
+    const client = fakeClient(scrum, items);
+    mount(client, scrumBoard, items);
+    await screen.findAllByRole("button", { name: /^Move W-1/ });
+
+    // On its way down the pointer crosses the column's cards before it reaches the end of them.
+    await pointerHold("W-1", 450, 60 + 43 * 80 + 20);
+    expect(cardsIn("To Do").slice(43, 45)).toEqual(["W-1", "W-143"]);
+    expect(cardsIn("To Do")).toHaveLength(51);
+    fireEvent.pointerMove(document, { clientX: 450, clientY: 60 + 50 * 80 + 20 });
+    await act(async () => {
+      await new Promise((resolve) => requestAnimationFrame(resolve));
+    });
+
+    // Shown in addition to the 50 cards the column shows, the last of which stays in view.
+    expect(cardsIn("To Do")).toHaveLength(51);
+    expect(cardsIn("To Do").slice(-1)).toEqual(["W-149"]);
+    expect(within(column("To Do")).getByText("+5 more")).toBeInTheDocument();
+    await act(async () => {
+      fireEvent.pointerUp(document, { clientX: 450, clientY: 60 + 50 * 80 + 20 });
+    });
+    await waitFor(() => expect(client.moveItem).toHaveBeenCalledWith("W-1", 1, { column: "todo", rank: "c5" }));
+  });
+
+  it("goes back to where it started when the drag is cancelled, and the store never moved it", async () => {
+    const client = fakeClient(scrum, scrumItems);
+    mount(client, scrumBoard, scrumItems);
+    const handle = await screen.findByRole("button", { name: "Move W-1" });
+
+    fireEvent.keyDown(handle, { code: "Space" });
+    await tick();
+    fireEvent.keyDown(document, { code: "ArrowRight" });
+    await tick();
+    expect(cardsIn("To Do")).toEqual(["W-1", "W-3", "W-4"]);
+    await act(async () => {
+      fireEvent.keyDown(document, { code: "Escape" });
+    });
+
+    expect(cardsIn("Backlog")).toEqual(["W-1", "W-2"]);
+    expect(cardsIn("To Do")).toEqual(["W-3", "W-4"]);
+    expect(workspaceStore.getState().issuesById["W-1"].columnId).toBe("backlog");
+    expect(client.getItem).not.toHaveBeenCalled();
   });
 });
 

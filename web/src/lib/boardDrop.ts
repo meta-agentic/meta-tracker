@@ -62,6 +62,37 @@ function columnOf(columns: Readonly<Record<ID, readonly Issue[]>>, id: ID): ID |
   return null;
 }
 
+/** Where the card `id` sits now: its column, its neighbours and its index. Null when no column holds it. */
+export function positionOf(columns: Readonly<Record<ID, readonly Issue[]>>, id: ID): DropTarget | null {
+  const column = columnOf(columns, id);
+  if (column === null) return null;
+  const issues = columns[column];
+  const index = issues.findIndex((issue) => issue.id === id);
+  return { column, before: issues[index - 1] ?? null, after: issues[index + 1] ?? null, index };
+}
+
+/** Whether two places are the same: one column, between the same two cards. */
+export function samePlace(a: DropTarget, b: DropTarget): boolean {
+  return a.column === b.column && a.before?.id === b.before?.id && a.after?.id === b.after?.id;
+}
+
+/**
+ * The columns with the card `id` taken out of its own and put into `to` at
+ * `index`: the board as it looks while a card is dragged over another column.
+ * The columns it does not change are the same arrays.
+ */
+export function moveInto(columns: Readonly<Record<ID, readonly Issue[]>>, id: ID, to: ID, index: number): Record<ID, Issue[]> {
+  const from = columnOf(columns, id);
+  const next: Record<ID, Issue[]> = { ...(columns as Record<ID, Issue[]>) };
+  if (from === null || !Object.hasOwn(columns, to)) return next;
+  const card = columns[from].find((issue) => issue.id === id)!;
+  next[from] = columns[from].filter((issue) => issue.id !== id);
+  const target = from === to ? next[from] : [...columns[to]];
+  target.splice(Math.max(0, Math.min(index, target.length)), 0, card);
+  next[to] = target;
+  return next;
+}
+
 /**
  * A dense-enough `order` between two cards, for the store until the server's
  * answer replaces it: the store sorts on it as a number, so a fraction works.
