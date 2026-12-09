@@ -43,6 +43,8 @@ export interface WorkspaceState extends PreferencesState, NavigationState {
   ingestSnapshot: (snapshot: WorkspaceSnapshot) => void;
   upsertIssue: (issue: Issue) => void;
   moveIssue: (issueId: ID, columnId: ID, order: number) => void;
+  /** Drops an item the server has deleted, until the next snapshot no longer carries it. */
+  removeIssue: (issueId: ID) => void;
   setActiveBoard: (boardId: ID | null) => void;
   /**
    * Loads the cached workspace. With `workspaceKey`, an entry cached for another
@@ -153,6 +155,19 @@ export function createWorkspaceStore(
           const issuesById = dict(state.issuesById);
           issuesById[issueId] = { ...existing, columnId, order };
           return { issuesById };
+        });
+        schedulePersist();
+      },
+
+      removeIssue: (issueId) => {
+        const existing = get().issuesById[issueId];
+        if (!existing) return;
+        set((state) => {
+          const issuesById = dict(state.issuesById);
+          delete issuesById[issueId];
+          const boardIssueIds = dict(state.boardIssueIds);
+          boardIssueIds[existing.boardId] = (boardIssueIds[existing.boardId] ?? []).filter((id) => id !== issueId);
+          return { issuesById, boardIssueIds };
         });
         schedulePersist();
       },

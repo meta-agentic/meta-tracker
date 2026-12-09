@@ -1,4 +1,4 @@
-import { memo } from "react";
+import { memo, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { Epic, Issue } from "../store/types";
 import { useNumberFormat } from "../i18n/format";
@@ -84,6 +84,12 @@ export interface IssueCardProps {
   issue: Issue;
   epic: Epic | null;
   onOpen: (issueId: string) => void;
+  /**
+   * Drawn in place of the title while the title is edited on the card: the
+   * card is then a plain box around the editor, since a field may not sit
+   * inside a button.
+   */
+  titleEditor?: ReactNode;
 }
 
 /**
@@ -94,21 +100,15 @@ export interface IssueCardProps {
  * Memoized so that opening or closing the detail panel, which re-renders the
  * board around it, does not re-render every card on the board.
  */
-export const IssueCard = memo(function IssueCard({ issue, epic, onOpen }: IssueCardProps) {
+export const IssueCard = memo(function IssueCard({ issue, epic, onOpen, titleEditor }: IssueCardProps) {
   const { t } = useTranslation();
   const number = useNumberFormat();
   const shownLabels = issue.labels.slice(0, MAX_CARD_LABELS);
   const hiddenLabels = issue.labels.length - shownLabels.length;
   const hasMeta = epic !== null || issue.labels.length > 0;
 
-  return (
-    <button
-      type="button"
-      className="vec-card"
-      data-issue-id={issue.id}
-      aria-haspopup="dialog"
-      onClick={() => onOpen(issue.id)}
-    >
+  const content = (
+    <>
       <span className="vec-card__top">
         <TypeBadge type={issue.type} compact />
         <span className="vec-key">{issue.key}</span>
@@ -124,7 +124,7 @@ export const IssueCard = memo(function IssueCard({ issue, epic, onOpen }: IssueC
           </span>
         )}
       </span>
-      <span className="vec-card__title">{issue.title}</span>
+      {titleEditor ?? <span className="vec-card__title">{issue.title}</span>}
       {hasMeta && (
         <span className="vec-card__meta">
           {epic && <EpicChip epic={epic} />}
@@ -140,6 +140,20 @@ export const IssueCard = memo(function IssueCard({ issue, epic, onOpen }: IssueC
           )}
         </span>
       )}
+    </>
+  );
+
+  if (titleEditor !== undefined) return <div className="vec-card vec-card--editing">{content}</div>;
+
+  return (
+    <button
+      type="button"
+      className="vec-card"
+      data-issue-id={issue.id}
+      aria-haspopup="dialog"
+      onClick={() => onOpen(issue.id)}
+    >
+      {content}
     </button>
   );
 });

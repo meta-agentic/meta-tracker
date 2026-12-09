@@ -242,6 +242,8 @@ export function toWorkspaceSnapshot(payload: WireWorkspacePayload): WorkspaceSna
       sprint: item.sprint ?? null,
       extension: readNumber(item.fields, FIELD.extension),
       intension: readNumber(item.fields, FIELD.intension),
+      rank: item.rank,
+      version: item.version,
     };
   });
 

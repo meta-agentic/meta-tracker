@@ -53,7 +53,12 @@ export interface WorkspaceApiClient {
   /** VEC-16's writes: each answers the item as written, or throws an `ApiError` carrying the problem. */
   createItem(body: ItemWrite & { column?: string; board?: string }): Promise<WireItem>;
   editItem(itemKey: string, version: number, body: ItemWrite): Promise<WireItem>;
-  moveItem(itemKey: string, version: number, body: { column: string; fields?: Record<string, unknown> }): Promise<WireItem>;
+  moveItem(
+    itemKey: string,
+    version: number,
+    body: { column: string; rank?: string; fields?: Record<string, unknown> },
+  ): Promise<WireItem>;
+  deleteItem(itemKey: string, version: number): Promise<void>;
 }
 
 /** A write's body: the title, and a JSON merge patch of the open fields. */
@@ -176,6 +181,9 @@ export function createWorkspaceApiClient(options: ClientOptions): WorkspaceApiCl
       return decodeItem(
         await http.sendJson("POST", `${workspacePath}/items/${encodeURIComponent(itemKey)}/move`, body, version),
       );
+    },
+    async deleteItem(itemKey, version) {
+      await http.sendDelete(`${workspacePath}/items/${encodeURIComponent(itemKey)}`, version);
     },
   };
 }
