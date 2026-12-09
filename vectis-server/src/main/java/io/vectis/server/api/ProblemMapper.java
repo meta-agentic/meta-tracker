@@ -4,6 +4,8 @@ package io.vectis.server.api;
 import io.vectis.command.CommandException;
 import io.vectis.command.CommandRejectedException;
 import io.vectis.command.ReadOnlyWorkspaceException;
+import io.vectis.command.SprintScopeException;
+import io.vectis.command.SprintStateConflictException;
 import io.vectis.command.StaleVersionException;
 import io.vectis.command.UnknownKeyException;
 import io.vectis.command.VersionRequiredException;
@@ -44,6 +46,8 @@ public class ProblemMapper {
                     + " If-Match, in quotes, as the item's ETag gives it, such as \"3\"", null);
             case StaleVersionException stale -> ProblemDetail.of(412, stale.getMessage(), null);
             case CommandRejectedException rejected -> ProblemDetail.of(422, rejected.getMessage(), rejected.violations());
+            case SprintScopeException scope -> ProblemDetail.of(409, scope.getMessage(), null);
+            case SprintStateConflictException state -> ProblemDetail.of(409, state.getMessage(), null);
         });
     }
 

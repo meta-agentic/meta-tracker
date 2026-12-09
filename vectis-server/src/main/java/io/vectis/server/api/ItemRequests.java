@@ -6,6 +6,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 import jakarta.ws.rs.core.MediaType;
+import java.time.LocalDate;
+import java.time.format.DateTimeParseException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -15,7 +17,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
- * The wire form of an item write, read into the values a command takes. Only the shape is checked
+ * The wire form of an item or sprint write, read into the values a command takes. Only the shape is checked
  * here, and a request that does not have it is malformed (400): a body that is not a JSON object
  * sent as JSON, a member of the wrong JSON type or one the write does not take, an {@code If-Match}
  * that is not one version. Whether the values keep the rules is the command layer's to say.
@@ -84,6 +86,22 @@ final class ItemRequests {
             throw ProblemException.badRequest(name + " is text");
         }
         return value.textValue();
+    }
+
+    /** The date member {@code name}, {@code YYYY-MM-DD}, or null if the body leaves it out or sends null. */
+    static LocalDate date(ObjectNode body, String name) {
+        JsonNode value = body.get(name);
+        if (value == null || value.isNull()) {
+            return null;
+        }
+        if (value.isTextual()) {
+            try {
+                return LocalDate.parse(value.textValue());
+            } catch (DateTimeParseException e) {
+                // reported below
+            }
+        }
+        throw ProblemException.badRequest(name + " is a date, YYYY-MM-DD");
     }
 
     /** The object member {@code name} as plain Java values, or null if the body leaves it out. */

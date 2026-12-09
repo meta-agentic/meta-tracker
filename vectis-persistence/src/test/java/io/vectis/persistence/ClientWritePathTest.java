@@ -330,6 +330,7 @@ class ClientWritePathTest {
                         (r, b) -> r.move(b.item(), b.fixture().column("done"), "z", Map.of("points", 3), 1, "tab-1")),
                 Map.entry("moveToSprint(Item,UUID)", (r, b) -> r.moveToSprint(b.item(), null)),
                 Map.entry("moveToSprint(Item,UUID,String)", (r, b) -> r.moveToSprint(b.item(), null, "tab-1")),
+                Map.entry("moveToSprint(Item,UUID,long,String)", (r, b) -> r.moveToSprint(b.item(), null, 1, "tab-1")),
                 Map.entry("edit(Item,long,String)", (r, b) -> r.edit(b.item().withTitle("Edited"), 1, "tab-1")),
                 Map.entry("delete(Item,String)", (r, b) -> r.delete(b.item(), "tab-1")),
                 Map.entry("delete(Item,long,String)", (r, b) -> r.delete(b.item(), 1, "tab-1")))

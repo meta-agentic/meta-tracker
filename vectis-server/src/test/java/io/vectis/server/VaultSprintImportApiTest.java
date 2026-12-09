@@ -147,6 +147,28 @@ class VaultSprintImportApiTest {
                 given().get("/api/v1/workspaces/VEC/items").jsonPath().getList("items").size());
     }
 
+    /**
+     * A workspace made sprints of its own before it was bound to the vault: a vault sprint with the
+     * key of one of them is skipped and reported, and that sprint keeps what it holds.
+     */
+    @Test
+    void aSprintMadeInVectisIsNeverOverwrittenAndTheVaultsSprintOfItsKeyIsReported() {
+        post().then().statusCode(200);
+        update("update workspace set source = null where key = 'VEC'");
+        given().contentType("application/json").body("{\"name\": \"Made here\"}")
+                .post("/api/v1/workspaces/VEC/sprints").then().statusCode(201).body("key", equalTo("VEC-S5"));
+        sprint("VEC-S5", "future", "goal: From the vault\n");
+        item("raw", "VEC-4", "TO DO", "sprint: VEC-S5\n", 1);
+
+        post().then().statusCode(200)
+                .body("problems", hasItem(containsString("sprint VEC-S5: workspace VEC already has a sprint made in"
+                        + " Vectis with this key, which the import does not overwrite")));
+
+        given().get("/api/v1/workspaces/VEC/sprints/VEC-S5").then().statusCode(200)
+                .body("name", equalTo("Made here")).body("goal", nullValue());
+        assertEquals(List.of(), itemKeys("VEC-S5"));
+    }
+
     @Test
     void anItemIsServedWithTheKeyOfItsSprintAndNullInTheBacklog() {
         post().then().statusCode(200);
