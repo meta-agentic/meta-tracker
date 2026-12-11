@@ -8,7 +8,7 @@ package io.vectis.command;
  */
 public abstract sealed class CommandException extends RuntimeException
         permits UnknownKeyException, ReadOnlyWorkspaceException, VersionRequiredException, StaleVersionException,
-        CommandRejectedException {
+        CommandRejectedException, SprintScopeException, SprintStateConflictException {
 
     CommandException(String message) {
         super(message);

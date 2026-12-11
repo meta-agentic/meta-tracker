@@ -138,7 +138,7 @@ public class ItemsResource {
         return commands.delete(command).map(done -> Response.noContent().build());
     }
 
-    private static String origin(String header) {
+    static String origin(String header) {
         return header == null ? CHANNEL : header;
     }
 

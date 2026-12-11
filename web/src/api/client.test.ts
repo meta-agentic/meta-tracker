@@ -331,3 +331,48 @@ describe("ApiClient", () => {
     await expect(api.listWorkspaces()).rejects.toThrow(/workspaces\[0\]\.template/);
   });
 });
+
+describe("the item writes", () => {
+  const writes = "https://tracker.example.test/api/v1/workspaces/W";
+
+  function writer(response: () => Response) {
+    const transport = vi.fn<(url: string, init: RequestInit) => Promise<Response>>(async () => response());
+    return { transport, client: createWorkspaceApiClient({ config, workspaceKey: "W", transport }) };
+  }
+
+  it("deletes an item against its version and reads nothing from the empty answer", async () => {
+    const { client, transport } = writer(() => new Response(null, { status: 204 }));
+
+    await expect(client.deleteItem("W-7", 3)).resolves.toBeUndefined();
+
+    const [url, init] = transport.mock.calls[0];
+    expect(url).toBe(`${writes}/items/W-7`);
+    expect(init.method).toBe("DELETE");
+    expect((init.headers as Record<string, string>)["If-Match"]).toBe('"3"');
+  });
+
+  it("reports a delete made against an old version as the server's 412", async () => {
+    const { client } = writer(
+      () =>
+        new Response(JSON.stringify({ type: "about:blank", title: "Precondition Failed", status: 412 }), {
+          status: 412,
+          headers: { "content-type": "application/problem+json" },
+        }),
+    );
+
+    const error = (await client.deleteItem("W-7", 2).catch((e: unknown) => e)) as ApiError;
+    expect(error.status).toBe(412);
+  });
+
+  it("sends a move's rank with its column", async () => {
+    const { client, transport } = writer(
+      () => new Response(JSON.stringify(itemFixture({ key: "W-7", column: "doing", rank: "1i" })), { status: 200 }),
+    );
+
+    await client.moveItem("W-7", 3, { column: "doing", rank: "1i" });
+
+    const [url, init] = transport.mock.calls[0];
+    expect(url).toBe(`${writes}/items/W-7/move`);
+    expect(JSON.parse(init.body as string)).toEqual({ column: "doing", rank: "1i" });
+  });
+});

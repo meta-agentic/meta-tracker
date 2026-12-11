@@ -27,6 +27,8 @@ export interface HttpClient {
    * `ifMatch` is the version a write to an existing item is made against.
    */
   sendJson(method: "POST" | "PATCH", path: string, body: unknown, ifMatch?: number): Promise<unknown>;
+  /** DELETEs `path`, made against version `ifMatch`; the answer carries no body. */
+  sendDelete(path: string, ifMatch: number): Promise<void>;
 }
 
 function buildHeaders(extra: Record<string, string> = {}): HeadersInit {
@@ -92,7 +94,13 @@ export function createHttpClient(options: HttpClientOptions): HttpClient {
   const { baseUrl, timeoutMs } = options;
   const transport = options.transport ?? defaultTransport;
 
-  async function request(method: string, path: string, init: RequestInit, signal?: AbortSignal): Promise<unknown> {
+  async function request(
+    method: string,
+    path: string,
+    init: RequestInit,
+    signal?: AbortSignal,
+    bodiless = false,
+  ): Promise<unknown> {
       const url = `${baseUrl}${path}`;
       const bound = withTimeout(timeoutMs, signal);
 
@@ -126,6 +134,7 @@ export function createHttpClient(options: HttpClientOptions): HttpClient {
         });
       }
 
+      if (bodiless) return undefined;
       try {
         return (await response.json()) as unknown;
       } catch (cause) {
@@ -145,5 +154,8 @@ export function createHttpClient(options: HttpClientOptions): HttpClient {
         }),
         body: JSON.stringify(body),
       }),
+    sendDelete: async (path, ifMatch) => {
+      await request("DELETE", path, { headers: buildHeaders({ "If-Match": `"${ifMatch}"` }) }, undefined, true);
+    },
   };
 }

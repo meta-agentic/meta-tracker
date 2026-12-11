@@ -202,7 +202,7 @@ class EventWriteGuardsTest {
     }
 
     @Test
-    void completingASprintAppendsOneEventPerMovedItemInDatabaseUuidOrder() {
+    void completingASprintAppendsItsOwnEventThenOnePerMovedItemInDatabaseUuidOrder() {
         Workspace ws = newWorkspace();
         Board board = newBoard(ws);
         Sprint sprint = active(board, "Sprint 1");
@@ -214,14 +214,15 @@ class EventWriteGuardsTest {
 
         sprints.complete(sprint.complete(), List.of(ids.get(2), ids.get(0), ids.get(1)), null).await().indefinitely();
 
-        List<JsonObject> appended = events(ws).subList(before, before + 3);
-        assertEquals(before + 3, events(ws).size());
+        assertEquals(before + 4, events(ws).size());
+        assertEquals("sprint.completed", events(ws).get(before).getString("type"));
+        List<JsonObject> appended = events(ws).subList(before + 1, before + 4);
         List<String> dbOrder = pool.preparedQuery("select id::text as id from item where id = any($1) order by id")
                 .execute(Tuple.of((Object) ids.toArray(UUID[]::new))).await().indefinitely()
                 .stream().map(row -> row.getString("id")).toList();
         assertEquals(dbOrder, appended.stream().map(e -> e.getJsonObject("item").getString("id")).toList());
         for (int i = 0; i < 3; i++) {
-            assertEquals(before + 1L + i, appended.get(i).getLong("seq"));
+            assertEquals(before + 2L + i, appended.get(i).getLong("seq"));
             assertEquals(3, appended.get(i).getJsonObject("item").getLong("version"));
         }
     }
@@ -246,6 +247,7 @@ class EventWriteGuardsTest {
         Sprint doneOnBoard = sprints.insert(Sprint.create(board.id(), "Finished")).await().indefinitely();
         pool.preparedQuery("update sprint set status = 'COMPLETED', completed_at = now() where id = $1")
                 .execute(Tuple.of(doneOnBoard.id())).await().indefinitely();
+        before = events(ws).size();
         assertInstanceOf(PlacementException.class, failure(() -> sprints.complete(
                 sprint.complete(), List.of(item.id()), doneOnBoard.id()).await().indefinitely()));
         assertEquals(before, events(ws).size());
@@ -257,7 +259,7 @@ class EventWriteGuardsTest {
         Board board = newBoard(ws);
         Board otherBoard = newBoard(ws);
         Sprint sprint = active(board, "Sprint 1");
-        Sprint misnamed = new Sprint(sprint.id(), otherBoard.id(), sprint.name(), SprintStatus.COMPLETED,
+        Sprint misnamed = new Sprint(sprint.id(), otherBoard.id(), sprint.key(), sprint.name(), SprintStatus.COMPLETED,
                 sprint.startedAt(), Instant.now());
 
         assertInstanceOf(IllegalSprintTransitionException.class,
