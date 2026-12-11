@@ -88,8 +88,8 @@ class SprintConstraintTest {
         // Deliberately bypasses SprintRepository. Were the rule only an application-level
         // pre-check, this row would be accepted and the invariant would be a convention.
         Throwable failure = assertThrows(Throwable.class, () -> pool.preparedQuery("""
-                        insert into sprint (id, board_id, name, status, started_at)
-                        values ($1, $2, $3, 'ACTIVE', now())
+                        insert into sprint (id, board_id, key, name, status, started_at)
+                        values ($1, $2, $3, $3, 'ACTIVE', now())
                         """)
                 .execute(Tuple.of(TimeOrderedId.next(), board.id(), "smuggled in"))
                 .await().indefinitely());
@@ -203,12 +203,12 @@ class SprintConstraintTest {
         // Sprint.start()'s own FUTURE-only check) simulates a stale caller: the row is no
         // longer FUTURE, so the persistence-layer guard — not the domain object's own
         // state — must be what refuses this.
-        Sprint stale = new Sprint(active.id(), active.boardId(), active.name(), SprintStatus.ACTIVE,
+        Sprint stale = new Sprint(active.id(), active.boardId(), active.key(), active.name(), SprintStatus.ACTIVE,
                 active.startedAt(), null);
         IllegalSprintTransitionException failure = assertThrows(IllegalSprintTransitionException.class,
                 () -> sprints.start(stale).await().indefinitely());
 
-        assertTrue(failure.getMessage().contains(active.id().toString()));
+        assertTrue(failure.getMessage().contains(active.key()));
         assertEquals(SprintStatus.ACTIVE, sprints.findById(active.id()).await().indefinitely().orElseThrow().status(),
                 "a refused transition must not touch started_at or otherwise re-write the row");
     }
@@ -222,12 +222,12 @@ class SprintConstraintTest {
         // Same shape as the start() case: a stale caller re-attempting complete() on a row
         // the database already moved past ACTIVE must be refused, not silently re-stamp
         // completed_at.
-        Sprint staleComplete = new Sprint(completed.id(), completed.boardId(), completed.name(),
+        Sprint staleComplete = new Sprint(completed.id(), completed.boardId(), completed.key(), completed.name(),
                 SprintStatus.COMPLETED, completed.startedAt(), java.time.Instant.now());
         IllegalSprintTransitionException failure = assertThrows(IllegalSprintTransitionException.class,
                 () -> sprints.complete(staleComplete, List.of(), null).await().indefinitely());
 
-        assertTrue(failure.getMessage().contains(completed.id().toString()));
+        assertTrue(failure.getMessage().contains(completed.key()));
         assertEquals(completed.completedAt(),
                 sprints.findById(completed.id()).await().indefinitely().orElseThrow().completedAt(),
                 "a refused transition must not re-stamp completed_at");
@@ -238,8 +238,8 @@ class SprintConstraintTest {
         Board board = newBoard(newWorkspace());
 
         Throwable failure = assertThrows(Throwable.class, () -> pool.preparedQuery("""
-                        insert into sprint (id, board_id, name, status)
-                        values ($1, $2, $3, 'PAUSED')
+                        insert into sprint (id, board_id, key, name, status)
+                        values ($1, $2, $3, $3, 'PAUSED')
                         """)
                 .execute(Tuple.of(TimeOrderedId.next(), board.id(), "paused sprint"))
                 .await().indefinitely());

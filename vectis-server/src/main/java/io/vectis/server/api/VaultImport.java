@@ -28,6 +28,8 @@ import java.util.stream.Collectors;
  * workspace named by the vault's key prefix if it does not exist, binds it to the vault, and upserts
  * the sprints and the items into its board. The vault is only read. Bound, the workspace is the
  * vault's projection (ADR-VEC-04 D1): a client's item write there is refused until write-back.
+ * A sprint made in Vectis before the binding is never overwritten: a vault sprint whose key it
+ * holds is skipped and reported among the problems.
  *
  * <p>This is the one writer outside the command layer that {@code CommandLayerArchitectureTest}
  * allows: it does not carry a client's command but reconciles the workspace with its source.
@@ -106,6 +108,11 @@ public class VaultImport {
                             KeyedBoard board = all.getFirst();
                             return demoteStale(board.board().id(), plan, problems)
                                     .chain(() -> sprints.upsertImported(board.board().id(), plan.sprints(), ORIGIN))
+                                    .invoke(sprintResult -> sprintResult.skipped().forEach(sprint -> problems.add(
+                                            "sprint " + sprint + ": workspace " + key + " already has a sprint made"
+                                                    + " in Vectis with this key, which the import does not overwrite;"
+                                                    + " the vault's sprint is skipped and its items are left without"
+                                                    + " a sprint")))
                                     .chain(sprintResult -> items.upsertAll(board.board().id(), imported, ORIGIN));
                         })
                         .onFailure(PlacementException.class).transform(e -> ProblemException.unprocessable(

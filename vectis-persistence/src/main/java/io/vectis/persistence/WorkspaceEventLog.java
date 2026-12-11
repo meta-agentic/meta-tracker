@@ -45,11 +45,12 @@ import java.util.regex.Pattern;
  * to here", not "this one event". A change that produces none consumes no {@code seq} and
  * rings nothing.
  *
- * <p>An item change made any other way is invisible to every board; every item mutation in
- * {@link ItemRepository} and the item moves of {@link SprintRepository#complete} go through
- * here. Writes that change no item append nothing today: sprint creation and start, a
- * sprint completion that moves no item, board and workspace creation. The event contract has
- * no sprint or board events yet.
+ * <p>A change made any other way is invisible to every board; every item mutation in
+ * {@link ItemRepository}, and the creation, start and completion of a sprint in Vectis in
+ * {@link SprintRepository}, go through here. An import's sprint writes go through here for the
+ * lock but append no event: neither the sprints it creates or updates nor an active sprint it
+ * completes to make room for the source's. Board and workspace creation append nothing: the event
+ * contract has no board or workspace events yet.
  */
 @ApplicationScoped
 public class WorkspaceEventLog {
@@ -101,7 +102,19 @@ public class WorkspaceEventLog {
      * null for a workspace Vectis owns, read under the same lock so that a change can refuse a
      * bound workspace without a race against the import that binds it.
      */
-    public record Scope(SqlConnection connection, UUID workspaceId, OffsetDateTime at, String source) {}
+    public record Scope(SqlConnection connection, UUID workspaceId, OffsetDateTime at, String source) {
+
+        /**
+         * This scope, if a client may write to its workspace: one bound to a backlog source fails with
+         * {@link SourceBoundWorkspaceException}, as read under the lock.
+         */
+        Scope owned() {
+            if (source != null) {
+                throw new SourceBoundWorkspaceException(workspaceId, source);
+            }
+            return this;
+        }
+    }
 
     private record Head(UUID workspaceId, StreamCursor cursor, OffsetDateTime at, String source) {}
 

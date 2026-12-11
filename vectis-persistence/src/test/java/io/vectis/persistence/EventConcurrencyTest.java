@@ -49,6 +49,9 @@ class EventConcurrencyTest {
 
     private static final AtomicInteger KEY_SEQ = new AtomicInteger();
     private static final int ITEMS = 8;
+
+    /** The events the fixture appends before any writer runs: its sprint's creation, then its items'. */
+    private static final int SETUP = 1 + ITEMS;
     private static final int WRITES = 240;
 
     @Inject WorkspaceRepository workspaces;
@@ -130,14 +133,14 @@ class EventConcurrencyTest {
             }
             assertEquals(List.of(), failures, "every writer commits: none deadlocks, none is refused");
 
-            long expectedHead = ITEMS + WRITES;
+            long expectedHead = SETUP + WRITES;
             List<JsonObject> log = payloads(f.ws());
             assertEquals(LongStream.rangeClosed(1, expectedHead).boxed().toList(),
                     log.stream().map(p -> p.getLong("seq")).toList(), "gap-free seqs from 1");
 
             // Per item, the versions on the stream climb by exactly one, and end at the stored version.
             Map<String, Long> lastVersion = new HashMap<>();
-            for (JsonObject p : log) {
+            for (JsonObject p : log.stream().filter(e -> e.containsKey("item")).toList()) {
                 JsonObject item = p.getJsonObject("item");
                 long version = item.getLong("version");
                 Long previous = lastVersion.put(item.getString("id"), version);
@@ -153,7 +156,7 @@ class EventConcurrencyTest {
             while ((doorbells.isEmpty() || doorbells.getLast() < expectedHead) && Instant.now().isBefore(deadline)) {
                 Thread.sleep(20);
             }
-            assertEquals(LongStream.rangeClosed(ITEMS + 1, expectedHead).boxed().toList(), doorbells,
+            assertEquals(LongStream.rangeClosed(SETUP + 1, expectedHead).boxed().toList(), doorbells,
                     "one doorbell per write, in commit order, which is seq order");
         } finally {
             listener.query("unlisten *").execute().await().indefinitely();
@@ -163,8 +166,8 @@ class EventConcurrencyTest {
 
     /**
      * A snapshot read while writers run must be internally consistent: every write here raises
-     * one item's version by one and appends one event, so a cursor at seq S over items created
-     * at seqs 1..ITEMS must see exactly {@code S - ITEMS} version increments.
+     * one item's version by one and appends one event, so a cursor at seq S over a fixture set up
+     * at seqs 1..SETUP must see exactly {@code S - SETUP} version increments.
      */
     @Test
     void snapshotsTakenDuringWritesAgreeWithTheirCursor() {
@@ -190,13 +193,13 @@ class EventConcurrencyTest {
         do {
             WorkspaceSnapshot snapshot = items.snapshot(f.ws().id()).await().indefinitely().orElseThrow();
             long increments = snapshot.items().stream().mapToLong(i -> i.version() - 1).sum();
-            assertEquals(snapshot.cursor().seq() - ITEMS, increments, "snapshot at " + snapshot.cursor());
+            assertEquals(snapshot.cursor().seq() - SETUP, increments, "snapshot at " + snapshot.cursor());
             snapshots++;
         } while (writing.get());
 
         inFlight.forEach(CompletableFuture::join);
         WorkspaceSnapshot last = items.snapshot(f.ws().id()).await().indefinitely().orElseThrow();
-        assertEquals(ITEMS + WRITES, last.cursor().seq());
+        assertEquals(SETUP + WRITES, last.cursor().seq());
         assertTrue(snapshots > 1, "snapshots were taken while the writes ran: " + snapshots);
     }
 
@@ -212,7 +215,7 @@ class EventConcurrencyTest {
         inFlight.forEach(CompletableFuture::join);
 
         for (Fixture f : List.of(a, b)) {
-            assertEquals(LongStream.rangeClosed(1, ITEMS + 30).boxed().toList(),
+            assertEquals(LongStream.rangeClosed(1, SETUP + 30).boxed().toList(),
                     payloads(f.ws()).stream().map(p -> p.getLong("seq")).toList());
             UUID wsId = f.ws().id();
             assertTrue(payloads(f.ws()).stream().allMatch(p -> p.getString("workspaceId").equals(wsId.toString())));

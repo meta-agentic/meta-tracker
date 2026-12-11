@@ -49,8 +49,16 @@ record FormConfig(Map<String, Field> fields, Map<String, ItemType> types, Map<St
     record ItemType(String key, String name, List<String> fields, List<String> required) {
     }
 
-    /** A state and the fields an item needs to enter it. */
-    record State(String key, String name, List<String> requires) {
+    /**
+     * A state, the fields an item needs to enter it, and its category ({@code START_STATE},
+     * {@code IN_PROGRESS} or {@code END_STATE}; null where the document gives none).
+     */
+    record State(String key, String name, List<String> requires, String category) {
+
+        /** Whether an item in this state is finished, whatever the outcome: delivered or not. */
+        boolean ended() {
+            return "END_STATE".equals(category);
+        }
     }
 
     static FormConfig of(Map<String, Object> effective) {
@@ -60,7 +68,8 @@ record FormConfig(Map<String, Field> fields, Map<String, ItemType> types, Map<St
                 fields,
                 entries(effective.get("itemTypes"), (k, m) -> new ItemType(k, name(m, k),
                         m.get("fields") != null ? strings(m.get("fields")) : every, strings(m.get("required")))),
-                entries(effective.get("states"), (k, m) -> new State(k, name(m, k), strings(m.get("requires")))),
+                entries(effective.get("states"), (k, m) -> new State(k, name(m, k), strings(m.get("requires")),
+                        m.get("category") instanceof String c ? c : null)),
                 map(effective.get("settings")).get("defaultItemType") instanceof String t ? t : null);
     }
 
@@ -72,7 +81,7 @@ record FormConfig(Map<String, Field> fields, Map<String, ItemType> types, Map<St
 
     /** The state named {@code key}; an undeclared state needs nothing. */
     State state(String key) {
-        return Optional.ofNullable(key).map(states::get).orElseGet(() -> new State(key, key, List.of()));
+        return Optional.ofNullable(key).map(states::get).orElseGet(() -> new State(key, key, List.of(), null));
     }
 
     /** The declared fields of {@code type} that have a default, in form order. */

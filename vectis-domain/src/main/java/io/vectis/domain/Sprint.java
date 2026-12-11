@@ -14,8 +14,12 @@ import java.util.UUID;
  * opt-in board setting precisely because it is the exception, not the default — so
  * single-active is the simpler invariant and the one that matches actual usage. It is
  * enforced server-side, at the persistence layer, not here.
+ *
+ * <p>{@code key} is what a client names the sprint by: the source's key for a sprint an import
+ * brings, {@code <workspace key>-S<n>} for one made in Vectis, minted when it is stored. It is null
+ * only on a sprint not stored yet.
  */
-public record Sprint(UUID id, UUID boardId, String name, SprintStatus status, Instant startedAt,
+public record Sprint(UUID id, UUID boardId, String key, String name, SprintStatus status, Instant startedAt,
         Instant completedAt) {
 
     public Sprint {
@@ -35,23 +39,28 @@ public record Sprint(UUID id, UUID boardId, String name, SprintStatus status, In
     }
 
     public static Sprint create(UUID boardId, String name) {
-        return new Sprint(TimeOrderedId.next(), boardId, name, SprintStatus.FUTURE, null, null);
+        return new Sprint(TimeOrderedId.next(), boardId, null, name, SprintStatus.FUTURE, null, null);
     }
 
     /** Starts the sprint. Legal only from {@link SprintStatus#FUTURE}. */
     public Sprint start() {
         if (status != SprintStatus.FUTURE) {
-            throw new IllegalStateException("cannot start sprint " + id + " from state " + status);
+            throw new IllegalStateException("cannot start sprint " + label() + " from state " + status);
         }
-        return new Sprint(id, boardId, name, SprintStatus.ACTIVE, now(), completedAt);
+        return new Sprint(id, boardId, key, name, SprintStatus.ACTIVE, now(), completedAt);
     }
 
     /** Completes the sprint. Legal only from {@link SprintStatus#ACTIVE}. */
     public Sprint complete() {
         if (status != SprintStatus.ACTIVE) {
-            throw new IllegalStateException("cannot complete sprint " + id + " from state " + status);
+            throw new IllegalStateException("cannot complete sprint " + label() + " from state " + status);
         }
-        return new Sprint(id, boardId, name, SprintStatus.COMPLETED, startedAt, now());
+        return new Sprint(id, boardId, key, name, SprintStatus.COMPLETED, startedAt, now());
+    }
+
+    /** Its key, or its id while it has none. */
+    public String label() {
+        return key != null ? key : id.toString();
     }
 
     /**
